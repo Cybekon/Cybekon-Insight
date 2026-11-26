@@ -1,0 +1,13 @@
+# Execution and approval policy
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+
+# Model reasoning
+model_reasoning_effort = "high"
+
+# Web search policy
+web_search = "disabled"
+
+# Workspace security
+[sandbox_workspace_write]
+network_access = false

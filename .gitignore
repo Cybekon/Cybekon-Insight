@@ -1,18 +1,52 @@
+# IDE and editor files
 .idea/
+.vscode/
 
-
+# Python virtual environments
 .venv/
 venv/
+env/
 
-
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
 
+# Python cache and compiled files
 __pycache__/
-*.pyc
+*.py[cod]
+
+# Testing and code quality
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-test_logs/
+# Build and distribution artifacts
+build/
+dist/
+*.egg-info/
 
-db/
+# Codex project configuration
+/.codex/*
+!/.codex/config.toml
+
+# Internal development documentation
+/.development/
+
+# Local runtime data
+/runtime/
+/test_logs/
+/db/
+/logs/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Operating system files
+.DS_Store
+Thumbs.db
