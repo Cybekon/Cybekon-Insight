@@ -45,8 +45,14 @@ An empty or unsupported value stops startup with a configuration error.
 Both modes record the original detection event and report thresholds locally.
 Simulation runs without firewall commands or applied rules. Live firewall
 enforcement is currently unavailable. Telegram delivery is temporarily
-disabled pending notification safety work. Existing Telegram settings have no
-effect on monitoring or simulation.
+disabled pending notification development and verification. Existing Telegram
+settings have no effect on monitoring or simulation.
+
+Older versions could include a configured bot token in notification error
+output. Historical exposure is unverified. If you used Telegram with an older
+version, revoke the old token through BotFather, generate a replacement, and
+update any authorized consumers of that bot. Treat any retained logs that may
+contain the old token as sensitive.
 
 ## Current limitations
 

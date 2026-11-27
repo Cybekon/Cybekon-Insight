@@ -2,6 +2,7 @@ import runpy
 import sqlite3
 import subprocess
 from contextlib import closing
+from http.client import HTTPSConnection
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -33,15 +34,18 @@ def isolated_monitor(tmp_path, monkeypatch):
     load_dotenv = Mock()
     spawn = Mock(side_effect=AssertionError("Subprocess execution is forbidden"))
     request = Mock(side_effect=AssertionError("HTTP requests are forbidden"))
+    https_request = Mock(side_effect=AssertionError("HTTPS requests are forbidden"))
     monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
     monkeypatch.setattr(subprocess, "Popen", spawn)
     monkeypatch.setattr(requests.Session, "request", request)
+    monkeypatch.setattr(HTTPSConnection, "request", https_request)
 
     yield log_path
 
     load_dotenv.assert_called_once_with()
     spawn.assert_not_called()
     request.assert_not_called()
+    https_request.assert_not_called()
 
 
 def run_entry_point():
