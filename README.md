@@ -1,4 +1,13 @@
 # Log Based Detection and Security Monitor
+
+> **Community safety notice for `v1.0.0`, `v1.0.1`, and the legacy code on `main`**
+>
+> These versions can automatically add Linux firewall rules when a detection threshold is reached and the process has sufficient privileges. A rule can interrupt legitimate access. If you run an affected version with firewall privileges, pause it and have an authorized administrator review any rules it added. Arrange recovery access to the host before reviewing the rules. Rules already added can remain active after the monitor stops.
+>
+> Some notification errors can include a configured Telegram bot token in console or service logs. If you ran an affected version with Telegram configured, revoke and replace the bot token through BotFather, update authorized consumers, and restrict access to retained logs. Historical token exposure is unverified.
+>
+> For unprivileged, monitoring-only evaluation, use [development commit `6baef1cf56e9c833ebbc8bf2774b1a209470db37`](https://github.com/Cybekon/Cybekon-Insight/tree/6baef1cf56e9c833ebbc8bf2774b1a209470db37#readme). This revision is available only as a development build. Live firewall enforcement and Telegram delivery are disabled.
+
 **Cybekon Insight** is a modular, high performance Intrusion Detection and Prevention System (IDS/IPS) designed for Linux servers. It monitors system logs in real time, identifies malicious patterns, logs threats to a database, and takes active defense measures by blocking attackers via system firewalls.
 
 ## 🚀 Key Features
