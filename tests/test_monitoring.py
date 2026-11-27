@@ -116,6 +116,8 @@ def test_invalid_mode_stops_before_monitoring(
     setting, isolated_monitor, monkeypatch, capsys
 ):
     monkeypatch.setenv("RESPONSE_MODE", setting)
+    tail_file = Mock(side_effect=AssertionError("Invalid configuration reached log tailing"))
+    monkeypatch.setattr(monitor, "tail_file", tail_file)
 
     assert run_entry_point() == 2
 
@@ -123,6 +125,7 @@ def test_invalid_mode_stops_before_monitoring(
         "[CONFIG ERROR] RESPONSE_MODE must be monitor or simulate.\n"
     )
     assert not DATABASE.exists()
+    tail_file.assert_not_called()
 
 
 def test_invalid_address_is_an_unsuccessful_simulation(
