@@ -22,4 +22,7 @@ def tail_file(filename):
                 yield line.strip()  # Send after removing invisible spaces at the end of the line
 
     except PermissionError:
-        print(f"[-] [ERROR] Permission denied for file: {filename}. Run as admin/root.")
+        print(
+            f"[-] [ERROR] Permission denied for file: {filename}. "
+            "Grant the monitoring account read access to the file."
+        )

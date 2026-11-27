@@ -1,93 +1,65 @@
-import os
 from dotenv import load_dotenv
-from src.monitor import tail_file
-from src.detector import DetectionEngine
-from src.notifier import TelegramNotifier
-from src.database import SecurityDB
-from src.blocker import FirewallBlocker
+
+from src.blocker import simulate_block
 from src.config import load_config
+from src.database import SecurityDB
+from src.detector import DetectionEngine
+from src.monitor import tail_file
 
-load_dotenv()
 
-
-def main():
+def main() -> int:
     try:
         config = load_config()
-    except ValueError as e:
-        print(f"[CONFIG ERROR] {e}")
-        return
+    except ValueError as error:
+        print(f"[CONFIG ERROR] {error}")
+        return 2
 
     log_path = config["log_path"]
     threshold = config["threshold"]
+    response_mode = config["response_mode"]
+    window_minutes = 5
 
-    print("--- Cybekon Insight Started ---")
-    print(f"Monitoring File: {log_path}")
-    print(f"Security Threshold: {threshold} attempts")
+    print(f"Log file: {log_path}")
+    print(f"Suspicious activity threshold: {threshold} events in {window_minutes} minutes")
+    print(f"Response mode: {response_mode}")
 
-    # Initialize professional modules
     db = SecurityDB()
     engine = DetectionEngine()
-    notifier = TelegramNotifier()
-    blocker = FirewallBlocker()
-
-    # Track blocked IPs in this session to avoid redundant commands
-    already_blocked_ips = set()
 
     try:
-        # Start continuous monitoring
         for line in tail_file(log_path):
-            # Step 1: Analyze the log line for threats
             result = engine.analyze(line)
+            if result is None:
+                continue
 
-            if result:
-                ip = result['ip']
+            ip = result["ip"]
+            if ip == "Unknown":
+                print("[DETECTOR] Suspicious pattern matched without a source address.")
+                continue
 
-                if ip == "Unknown":
-                    print(f"⚠️  [DETECTOR] Threat detected but Attacker IP could not be parsed. Line: {line}")
-                    continue
+            db.save_alert(result)
+            event_count = db.get_ip_count(ip, minutes=window_minutes)
+            print(f"[DETECTOR] Suspicious events for {ip}: {event_count}/{threshold}")
 
-                # Step 2: Save the event to the database (History/Logs)
-                db.save_alert(result)
+            if event_count < threshold:
+                continue
 
-                # Step 3: Check how many times this IP has attacked in the last 5 minutes
-                attack_count = db.get_ip_count(ip, minutes=5)
-
-                print(f"🔍 [LOG] IP: {ip} | Attempt: {attack_count}/{threshold}")
-
-                # Step 4: Decision Making (Logic)
-                if attack_count >= threshold:
-                    # Prevent redundant blocking and notifications
-                    if ip not in already_blocked_ips:
-                        # Upgrade the alert level
-                        result['rule'] = f"🚨 BRUTE FORCE DETECTED ({attack_count} attempts)"
-
-                        # Step 5: Active Response (Firewall Block)
-                        block_status = blocker.block_ip(ip)
-
-                        if block_status:
-                            already_blocked_ips.add(ip)
-                        else:
-                            print(f"⚠️  [FIREWALL ERROR] Failed to apply block rule for IP: {ip}")
-
-                        # Step 6: Send Notification
-                        notif_status = notifier.send_alert(result)
-
-                        if notif_status:
-                            print(f"📱 ALERT: Critical threat notification sent for IP: {ip}")
-                        else:
-                            print(f"⚠️  ERROR: Failed to send Telegram notification.")
-                    else:
-                        print(f"ℹ️  [INFO] IP {ip} is already blocked. Skipping action.")
-
-                # Optional: Initial warning
-                elif attack_count == 1:
-                    print(f"⚠️  WARNING: Initial threat detected from {ip}")
-
+            print(f"[ALERT] Suspicious activity threshold reached for {ip}.")
+            if response_mode == "monitor":
+                print("[RESPONSE] Monitoring only. Firewall action skipped.")
+            elif simulate_block(ip) == "simulated":
+                print(f"[RESPONSE] Simulated block for {ip}. No firewall rule was applied.")
+            else:
+                print(f"[RESPONSE] Simulation unsuccessful for {ip}. Invalid IP address.")
     except KeyboardInterrupt:
-        print("\n👋 System shut down by user. Security monitoring terminated.")
-    except Exception as e:
-        print(f"\n❌ CRITICAL SYSTEM ERROR: {e}")
+        print("\nMonitoring stopped by user.")
+    except Exception as error:
+        print(f"\n[ERROR] Monitoring stopped: {error}")
+        return 1
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    load_dotenv()
+    raise SystemExit(main())

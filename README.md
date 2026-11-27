@@ -1,56 +1,71 @@
-# Log Based Detection and Security Monitor
-**Cybekon Insight** is a modular, high performance Intrusion Detection and Prevention System (IDS/IPS) designed for Linux servers. It monitors system logs in real time, identifies malicious patterns, logs threats to a database, and takes active defense measures by blocking attackers via system firewalls.
+# Cybekon Insight Community
 
-## 🚀 Key Features
+Cybekon Insight monitors a local log file for suspicious patterns, records
+matching events in SQLite, and reports when a source address reaches a
+configurable threshold. The included heuristics cover some SSH failed logins,
+invalid users, SQL injection patterns, and directory traversal patterns.
 
-* **Real time Log Tailing:** Continuously monitors log files without high CPU overhead.
-* **Pattern Based Detection:** Uses advanced Regex to identify SSH brute-force, SQL Injection attempts, and unauthorized access.
-* **Intelligent Thresholds:** Distinguishes between accidental mistyping and coordinated brute force attacks.
-* **Persistent Database:** Stores every security event in a local SQLite database for forensic analysis.
-* **Active Defense (IPS):** Automatically injects `iptables` rules to drop packets from verified attackers.
-* **Instant Alerting:** Sends high priority security notifications to your phone via Telegram Bot API.
+## Run the monitor
 
-## 🏛️ Modular Architecture
-The project is built on the **Separation of Concerns** principle:
+These instructions apply to the `dev` branch. Use Python 3.10 or later.
+Run as an unprivileged account with read access to the selected log and
+write access to the local working directory.
 
-* **`monitor.py`**: The "Eyes" - Handles low-level file reading.
-* **`detector.py`**: The "Brain" - Analyzes patterns and determines threats.
-* **`database.py`**: The "Memory" - Records history and tracks attack frequency.
-* **`blocker.py`**: The "Shield" - Executes firewall commands to mitigate threats.
-* **`notifier.py`**: The "Voice" - Communicates critical alerts to the admin.
-
-## 🛠️ Installation & Setup
-
-### 1. Requirements
-* Python 3.10+
-* Linux (Kali, Ubuntu, Debian, etc.) with `iptables`
-* Root/Sudo privileges (for firewall blocking)
-
-### 2. Clone and Prepare
 ```bash
-# Clone the repository
-git clone https://github.com/Cybekon/Cybekon-Insight.git
+git clone --branch dev --single-branch https://github.com/Cybekon/Cybekon-Insight.git
 cd Cybekon-Insight
-
-# Setup virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+cp .env.example .env
 ```
-### 3. Configuration
-Create a `.env` file in the project root directory and fill in your credentials (Check .env.example file)
 
+Set `LOG_FILE_PATH` in `.env` to a readable log file. The example uses
+`/var/log/auth.log` on Linux. Set `THRESHOLD` to a positive integer. The
+monitor counts matches for one source address within five minutes and reports
+when the count reaches that threshold. It defaults to five.
 
-**Note**: Make sure your bot has been started (click /start in Telegram) before running the script, otherwise the first notification might fail.
+```bash
+python main.py
+```
 
-## ⚠️ Disclaimer
+Press Ctrl+C to stop. The monitor reads new lines from the end of the selected
+file and saves matching events to `db/security_events.db` relative to the
+working directory. Use a working directory with access restricted to the
+monitoring account because the database contains original matching log lines.
 
-This tool is developed for **educational and ethical security monitoring purposes only**. 
+## Response modes
 
-* **Automated Blocking:** The automatic IP blocking feature modifies system firewall rules (`iptables`). Use it with caution, as improper configuration could lead to unintended service disruptions or self-lockouts.
-* **Usage:** The developer is not responsible for any misuse, damage, or illegal activities caused by this software. 
-* **Environment:** It is highly recommended to test this tool in a controlled lab environment before deploying it on production servers.
+| `RESPONSE_MODE` | Behavior at the threshold |
+| --- | --- |
+| `monitor` (default when unset) | Report suspicious activity locally and skip firewall action. |
+| `simulate` | Check that the detected address is valid and report a hypothetical block. Report an invalid address as an unsuccessful simulation. |
 
-**Always ensure you have an alternative way to access your server (like a serial console or out-of-band management) when testing firewall automation.**
+An empty or unsupported value stops startup with a configuration error.
+Both modes record the original detection event and report thresholds locally.
+Simulation runs without firewall commands or applied rules. Live firewall
+enforcement is currently unavailable. Telegram delivery is temporarily
+disabled pending notification safety work. Existing Telegram settings have no
+effect on monitoring or simulation.
+
+## Current limitations
+
+- Patterns support specific text layouts and IPv4-shaped source fields. A
+  match signals suspicious activity requiring review.
+- Monitoring starts at the end of one file. Restart the monitor after log
+  rotation. Existing lines are skipped at startup.
+- The local database retains original matching records and currently has no
+  automatic retention policy.
+
+## Run tests
+
+With the runtime dependencies installed in the project virtual environment:
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m pytest tests
+```
+
+The tests use synthetic logs and temporary databases, and guard subprocess
+and HTTP execution. On Windows, use `.\.venv\Scripts\python.exe` in place
+of `python` when the environment is inactive.
