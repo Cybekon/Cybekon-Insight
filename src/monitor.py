@@ -10,16 +10,20 @@ def tail_file(filename):
             time.sleep(1)
 
     try:
-        # We prevented it from crashing due to strange characters by adding encoding and error handling
-        with open(filename, 'r', encoding='utf-8', errors='ignore') as f:
+        # Keep undecodable bytes visible so they cannot turn an invalid token into a valid one.
+        with open(filename, 'r', encoding='utf-8', errors='replace') as f:
             f.seek(0, os.SEEK_END)
 
+            fragments = []
             while True:
                 line = f.readline()
                 if not line:
                     time.sleep(0.1)  # do not tire the processor
                     continue
-                yield line.strip()  # Send after removing invisible spaces at the end of the line
+                fragments.append(line)
+                if line.endswith('\n'):
+                    yield ''.join(fragments).removesuffix('\n')
+                    fragments.clear()
 
     except PermissionError:
         print(

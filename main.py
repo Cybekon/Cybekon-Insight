@@ -33,10 +33,6 @@ def main() -> int:
                 continue
 
             ip = result["ip"]
-            if ip == "Unknown":
-                print("[DETECTOR] Suspicious pattern matched without a source address.")
-                continue
-
             db.save_alert(result)
             event_count = db.get_ip_count(ip, minutes=window_minutes)
             print(f"[DETECTOR] Suspicious events for {ip}: {event_count}/{threshold}")

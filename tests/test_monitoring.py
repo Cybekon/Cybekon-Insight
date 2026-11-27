@@ -1,4 +1,5 @@
 import runpy
+import socket
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -11,7 +12,7 @@ import dotenv
 import pytest
 import requests
 
-from src import monitor
+from src import blocker, monitor
 
 
 ENTRY_POINT = Path(__file__).resolve().parents[1] / "main.py"
@@ -35,10 +36,14 @@ def isolated_monitor(tmp_path, monkeypatch):
     spawn = Mock(side_effect=AssertionError("Subprocess execution is forbidden"))
     request = Mock(side_effect=AssertionError("HTTP requests are forbidden"))
     https_request = Mock(side_effect=AssertionError("HTTPS requests are forbidden"))
+    network = Mock(side_effect=AssertionError("DNS and socket connections are forbidden"))
     monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
     monkeypatch.setattr(subprocess, "Popen", spawn)
     monkeypatch.setattr(requests.Session, "request", request)
     monkeypatch.setattr(HTTPSConnection, "request", https_request)
+    monkeypatch.setattr(socket, "getaddrinfo", network)
+    monkeypatch.setattr(socket, "gethostbyname", network)
+    monkeypatch.setattr(socket.socket, "connect", network)
 
     yield log_path
 
@@ -46,6 +51,7 @@ def isolated_monitor(tmp_path, monkeypatch):
     spawn.assert_not_called()
     request.assert_not_called()
     https_request.assert_not_called()
+    network.assert_not_called()
 
 
 def run_entry_point():
@@ -132,18 +138,75 @@ def test_invalid_mode_stops_before_monitoring(
     tail_file.assert_not_called()
 
 
-def test_invalid_address_is_an_unsuccessful_simulation(
+def test_invalid_source_is_discarded_before_recording_or_simulation(
     isolated_monitor, monkeypatch, capsys
 ):
     monkeypatch.setenv("RESPONSE_MODE", "simulate")
     monkeypatch.setenv("THRESHOLD", "1")
     event = "Failed password for alice from 999.0.2.10 port 2200 ssh2"
+    simulation = Mock(side_effect=AssertionError("An invalid source reached simulation"))
+    monkeypatch.setattr(blocker, "simulate_block", simulation)
     append_at_first_poll(monkeypatch, isolated_monitor, [event])
 
     assert run_entry_point() == 0
 
     output = capsys.readouterr().out
-    assert "Suspicious activity threshold reached for 999.0.2.10." in output
-    assert "Simulation unsuccessful for 999.0.2.10. Invalid IP address." in output
+    assert "Suspicious activity threshold reached" not in output
+    assert "999.0.2.10" not in output
     assert "Simulated block" not in output
-    assert recorded_events() == [("ssh_failed_password", "999.0.2.10", event)]
+    assert recorded_events() == []
+    simulation.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("ssh_source", "web_source", "canonical"),
+    [
+        ("2001:0DB8:0000:0000:0000:0000:0000:0010", "2001:db8::10", "2001:db8::10"),
+        ("::ffff:192.0.2.10", "192.0.2.10", "192.0.2.10"),
+    ],
+)
+def test_equivalent_sources_share_a_threshold_and_keep_original_evidence(
+    ssh_source, web_source, canonical, isolated_monitor, monkeypatch, capsys
+):
+    monkeypatch.setenv("RESPONSE_MODE", "simulate")
+    ssh = f"Oct  2 10:11:12 host sshd[42]: Invalid user bob from {ssh_source} port 2201"
+    web_start = f'{web_source} - - [02/Oct/2026:10:11:12 +0000]'
+    benign = f'{web_start} "GET /index HTTP/1.1" 200 42 "-" "UNION SELECT"'
+    suspicious = f'{web_start} "GET /files/../example.txt HTTP/1.1" 404 0'
+    append_at_first_poll(monkeypatch, isolated_monitor, [ssh, benign, suspicious])
+
+    assert run_entry_point() == 0
+
+    output = capsys.readouterr().out
+    assert f"Suspicious events for {canonical}: 1/2" in output
+    assert output.count(f"Suspicious activity threshold reached for {canonical}.") == 1
+    assert f"Simulated block for {canonical}. No firewall rule was applied." in output
+    assert recorded_events() == [
+        ("invalid_user", canonical, ssh),
+        ("directory_traversal", canonical, suspicious),
+    ]
+
+
+def test_tailer_waits_for_record_end_and_does_not_join_invalid_address_bytes(
+    isolated_monitor, monkeypatch, capsys
+):
+    fragments = iter([
+        b"Invalid user bob from 192.0.2.10",
+        b"0 port 2201  \nInvalid user bob from 192.\xff0.2.11 port 2201\n",
+    ])
+
+    def poll(_interval):
+        fragment = next(fragments, None)
+        if fragment is None:
+            raise KeyboardInterrupt
+        with isolated_monitor.open("ab") as log:
+            log.write(fragment)
+
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=poll))
+
+    assert run_entry_point() == 0
+
+    assert "Suspicious activity threshold reached" not in capsys.readouterr().out
+    assert recorded_events() == [
+        ("invalid_user", "192.0.2.100", "Invalid user bob from 192.0.2.100 port 2201  "),
+    ]
