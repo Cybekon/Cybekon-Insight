@@ -98,14 +98,31 @@ Do not automatically start the next development phase.
 
 ## 8. Git and Release Policy
 
-- Use the dev branch for active development.
-- Preserve the main branch as the stable release branch.
+- Use `dev` for Community development and preserve
+  `main` as the stable release branch.
+- Push Community changes only to `origin/dev` and
+  internal records only to the private repo's `origin/main`.
 - Do not switch branches without approval.
-- Do not commit, push, merge, tag, or publish releases
-  without explicit user authorization.
-- Do not rewrite Git history without explicit approval.
-- Suggest clear Conventional Commits messages.
-- Never overwrite unrelated user changes.
+- Implementation approval may explicitly authorize commits and
+  pushes for the completed task. Perform those operations without
+  asking again when authorized. Never bypass sandbox or network
+  approval prompts.
+- Before each commit and push, verify the repository root,
+  current branch, remote URLs and destination branch, and staged
+  files. Before pushing, also inspect the outgoing commits.
+- Stage explicit paths. Review staged content for secrets,
+  private data, unintended changes, and repository boundaries.
+- Run applicable tests and quality checks before committing
+  implementation changes. Do not push failing or unverified
+  implementation as completed work.
+- Use clear Conventional Commits messages and keep Community and
+  Internal commits separate.
+- Obtain approval before merging branches.
+- Obtain separate authorization to merge into Community `main`,
+  create tags, publish releases, force-push, rewrite history,
+  or change remotes.
+- Stop and report unexpected changes or conflicts. Never
+  overwrite unrelated user changes.
 
 ## 9. Development Records
 
@@ -143,7 +160,8 @@ At the end of each implementation task, report:
 - Tests executed and actual results.
 - Security considerations.
 - Known limitations and unresolved issues.
-- Suggested commit message.
+- Actual commit hashes and push results for authorized Git
+  operations, or suggested commit messages for uncommitted work.
 - Recommended next task.
 
 Do not mark incomplete work as completed.
@@ -177,12 +195,7 @@ Git repositories.
 - Never stage the internal repository in the public repository.
 - Never copy confidential internal records into public files.
 - Never use force-add to bypass repository ignore rules.
-- Do not modify Git remotes without approval.
-- Do not commit or push either repository without
-  explicit user authorization.
 - Review changes in both repositories independently.
-- Provide separate suggested commit messages when
-  both repositories contain changes.
 - If the internal repository is unavailable, report
   the limitation and do not recreate or overwrite it.
 
