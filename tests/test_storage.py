@@ -2,6 +2,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
@@ -160,6 +161,23 @@ def test_exhausted_lock_budget_preserves_checkpoint_for_restart(tmp_path, monkey
     assert reopened.load_checkpoint() == progress.previous
     assert observations(reopened) == []
     assert reopened.record_and_count(EVENT, NOW, WINDOW_START, progress=progress) == 1
+
+
+def test_checkpoint_compare_and_swap_matches_the_complete_prior_checkpoint(tmp_path):
+    db = SecurityDB(tmp_path)
+    progress = seed_checkpoint(db, tmp_path)
+    earlier = progress.previous
+    assert earlier is not None
+    replacement = replace(earlier, anchor="d" * 64)
+
+    with pytest.raises(CheckpointError, match="checkpoint changed"):
+        db.advance_checkpoint(Progress(None, replacement))
+    db.advance_checkpoint(Progress(earlier, replacement))
+    with pytest.raises(CheckpointError, match="checkpoint changed"):
+        db.record_and_count(EVENT, NOW, WINDOW_START, progress=progress)
+
+    assert db.load_checkpoint() == replacement
+    assert observations(db) == []
 
 
 def test_real_read_only_database_is_not_retried(tmp_path, monkeypatch):

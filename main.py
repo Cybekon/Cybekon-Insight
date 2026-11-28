@@ -1,31 +1,40 @@
+import errno
+import signal
 import sqlite3
+import sys
+from collections.abc import Callable
 from contextlib import closing
 from functools import partial
 
 from dotenv import load_dotenv
 
 from src.blocker import simulate_block
+from src.checkpoints import CheckpointError
 from src.config import load_config
 from src.correlation import WINDOW_MINUTES, correlate
 from src.database import SecurityDB
 from src.detector import DetectionEngine
+from src.log_files import LogSourceError
 from src.monitor import tail_file
 from src.retention import RetentionMaintenance
 from src.sqlite_state import storage_diagnostic
 
 
-def main() -> int:
+def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
     try:
         config = load_config()
     except ValueError as error:
         print(f"[CONFIG ERROR] {error}")
         return 2
+    if stop_requested():
+        print("Monitoring stopped by request.")
+        return 0
 
     log_path = config["log_path"]
     threshold = config["threshold"]
     response_mode = config["response_mode"]
 
-    print(f"Log file: {log_path}")
+    print("[MONITOR] Initializing local state.", flush=True)
     print(
         f"Suspicious activity threshold: {threshold} events per rule family "
         f"in {WINDOW_MINUTES} minutes"
@@ -41,8 +50,11 @@ def main() -> int:
         maintenance.run_if_due()
         with closing(tail_file(
             log_path, saved, db.advance_checkpoint, on_idle=maintenance.run_if_due,
+            stop_requested=stop_requested,
         )) as records:
             for record in records:
+                if stop_requested():
+                    break
                 maintenance.run_if_due()
                 event = engine.detect(record.text)
                 if event is None:
@@ -72,20 +84,48 @@ def main() -> int:
                     print(f"[RESPONSE] Simulation unsuccessful for {ip}. Invalid IP address.")
     except KeyboardInterrupt:
         print("\nMonitoring stopped by user.")
+        return 0
     except sqlite3.Error as error:
         print(f"\n[STORAGE ERROR] Monitoring stopped: {storage_diagnostic(error)}")
         return 1
-    except PermissionError as error:
-        print(f"\n[ERROR] Monitoring stopped: {error}")
+    except PermissionError:
+        print("\n[ERROR] Monitoring stopped: log or local state access denied.")
         print("Check that the monitoring account can read the log and write its local state.")
         return 1
-    except Exception as error:
+    except (CheckpointError, LogSourceError) as error:
         print(f"\n[ERROR] Monitoring stopped: {error}")
         return 1
+    except OSError as error:
+        if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            print("\n[STORAGE ERROR] Monitoring stopped: filesystem space or quota exhausted.")
+        else:
+            detail = f" (OS error {error.errno})" if error.errno is not None else ""
+            print(f"\n[ERROR] Monitoring stopped: log or local state I/O failed{detail}.")
+        return 1
+    except Exception:
+        print("\n[ERROR] Monitoring stopped: unexpected application failure.")
+        return 1
 
+    if stop_requested():
+        print("\nMonitoring stopped by request.")
     return 0
 
 
+def run_cli() -> int:
+    stopping = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = signal.signal(signal.SIGTERM, request_stop) if sys.platform == "linux" else None
+    try:
+        load_dotenv()
+        return main(stop_requested=lambda: stopping)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
 if __name__ == "__main__":
-    load_dotenv()
-    raise SystemExit(main())
+    raise SystemExit(run_cli())

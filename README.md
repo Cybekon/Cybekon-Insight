@@ -35,6 +35,27 @@ relative to the working directory. Use a working directory with access
 restricted to the monitoring account. The database contains original matching
 record text and the local checkpoint.
 
+## Operational states
+
+- **Initializing** means the configuration passed validation and local state
+  is being opened and checked. Invalid configuration exits with status 2.
+- **Waiting** means the configured path is missing. The monitor retries
+  with a delay, and can finish readable bytes from an old generation.
+- **Monitoring ready** means local state is initialized and the configured
+  file has a usable, validated position. The monitor reports recovery,
+  truncation and replacement separately. The monitor flushes state messages
+  even when the console is redirected. Service-manager readiness remains
+  a deployment concern.
+- **Stopped** means Ctrl+C or a Linux SIGTERM requested a clean shutdown
+  with exit status 0. SIGTERM is handled between records, so an in-flight
+  local operation can finish. A permission, I/O, state or unexpected
+  application failure exits with status 1.
+
+The console reports canonical source addresses and rule families for
+observations. Operational diagnostics omit configured paths, raw matching
+records, and underlying I/O exception text. Keep console access scoped to
+operators because the canonical addresses can still be sensitive.
+
 ## Log startup, rotation and restart
 
 - **First open.** Monitoring starts at EOF on the first readable open of a
@@ -227,6 +248,11 @@ checkpoint, including after an uncertain commit. Stop the monitor before
 copying state for inspection or backup, and keep any SQLite sidecar files
 with the database. Existing journal settings remain in effect.
 
+Filesystem space and quota errors get a dedicated diagnostic. The monitor
+leaves space alerts and capacity limits to the deployment. Restoring
+available space allows a restart from the committed checkpoint when
+the database and log generation remain usable.
+
 The database path is `db/security_events.db` under the working directory.
 On POSIX, the monitor requests mode `0700` for a new state directory and
 `0600` for a new database file. It reports existing group or other access
@@ -235,6 +261,21 @@ through the directory ACL. Use a trusted local directory whose permissions
 also protect the database's journal and other sidecars. The monitor rejects
 linked state files and non-regular database files. Observations retain
 original matching text, which can contain sensitive records.
+
+## Resource boundaries
+
+The reader uses 16 KiB chunks, one pending record of at most 64 KiB, and
+256-byte file samples for continuity checks. Parser allocations can grow
+with the accepted record size. Recovery scans the configured directory for
+a matching old file when needed, so a directory with many entries can
+delay recovery. Normal polling waits 100 ms at EOF or one second while
+the configured path is missing.
+
+Each complete record advances progress in one SQLite transaction. The
+transaction cost includes counting matching observations in the active
+window and depends on storage and contention. Keep log and database
+storage local and verify ingestion lag and growth under the intended
+workload.
 
 ## Response modes
 
@@ -275,3 +316,29 @@ python -m pytest tests
 The tests use synthetic logs and temporary databases, and guard subprocess,
 DNS, socket and HTTP execution. On Windows, use `.\.venv\Scripts\python.exe`
 in place of `python` when the environment is inactive.
+
+## Reproduce the bounded monitor benchmark
+
+From the repository root on Linux or Ubuntu WSL2, run each workload in
+a fresh process. Choose a local Linux filesystem for the temporary data.
+
+```sh
+for workload in idle benign mixed suspicious burst; do
+    python -B -m benchmarks.monitor_baseline "$workload"
+done
+```
+
+The harness uses synthetic SSH records and a temporary SQLite database.
+It measures two seconds of idle polling, paced 800-record workloads
+with 5%, 50% or 100% observations, and a 1,600-record burst with 50%
+observations. The mixed run renames the log with 25 unread records on
+the old handle. Every run checks record order, persisted observations
+and the final checkpoint.
+
+The output reports wall time, process CPU as a share of one logical CPU,
+resident and peak memory, throughput, latency percentiles, and database
+growth before a separate 500-row retention sample. Repeat runs and
+compare medians on the same machine. Console output and service-manager
+overhead are outside the measurement. Results depend on polling cadence,
+storage and workload, and a single machine cannot establish deployment
+capacity.

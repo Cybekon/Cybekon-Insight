@@ -1,7 +1,10 @@
+import errno
 import runpy
+import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPSConnection
@@ -234,7 +237,9 @@ def test_permission_failure_exits_with_guidance_without_claiming_readiness(
 
     assert run_entry_point() == 1
     output = capsys.readouterr().out
-    assert "synthetic log access denied" in output
+    assert "log or local state access denied" in output
+    assert "synthetic log access denied" not in output
+    assert str(isolated_monitor) not in output
     assert "monitoring account" in output
     assert "[MONITOR] Monitoring" not in output
 
@@ -311,5 +316,84 @@ def test_unexpected_loop_failure_exits_and_closes_log_handle(
     monkeypatch.setattr(monitor, "_path_identity", fail_probe)
 
     assert run_entry_point() == 1
-    assert "synthetic polling failure" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "log or local state I/O failed" in output
+    assert "synthetic polling failure" not in output
     assert len(opened) == 1 and opened[0].closed
+
+
+def test_ready_state_follows_durable_checkpoint_without_reporting_path(
+    isolated_monitor, monkeypatch, capsys
+):
+    def stop(_interval):
+        with closing(sqlite3.connect(DATABASE)) as connection:
+            assert connection.execute(
+                "SELECT byte_offset FROM log_checkpoint WHERE slot = 1"
+            ).fetchone() == (0,)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=stop))
+
+    assert run_entry_point() == 0
+    output = capsys.readouterr().out
+    assert output.index("Initializing local state") < output.index("Monitoring ready")
+    assert "Monitoring stopped by user" in output
+    assert str(isolated_monitor) not in output
+
+
+def test_full_filesystem_diagnostic_exits_without_disclosing_path(
+    isolated_monitor, monkeypatch, capsys
+):
+    def full(_db):
+        raise OSError(errno.ENOSPC, "synthetic disk error", str(isolated_monitor))
+
+    monkeypatch.setattr(SecurityDB, "setup_db", full)
+
+    assert run_entry_point() == 1
+    output = capsys.readouterr().out
+    assert "[STORAGE ERROR]" in output
+    assert "filesystem space or quota exhausted" in output
+    assert "Monitoring ready" not in output
+    assert "synthetic disk error" not in output
+    assert str(isolated_monitor) not in output
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CLI SIGTERM behavior")
+@pytest.mark.parametrize("missing", [True, False], ids=["waiting", "active"])
+def test_linux_sigterm_stops_cleanly_and_restores_handler(
+    missing, isolated_monitor, monkeypatch, capsys
+):
+    opened = []
+    actual_open = monitor.open_log
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    if missing:
+        isolated_monitor.unlink()
+
+    def track(path):
+        stream = actual_open(path)
+        opened.append(stream)
+        return stream
+
+    def poll(_interval):
+        if not missing and isolated_monitor.stat().st_size == 0:
+            with isolated_monitor.open("a", encoding="utf-8") as log:
+                log.write(FIRST_EVENT + "\n")
+        else:
+            signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(monitor, "open_log", track)
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=poll))
+
+    assert run_entry_point() == 0
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
+    output = capsys.readouterr().out
+    assert "Monitoring stopped by request" in output
+    assert str(isolated_monitor) not in output
+    if missing:
+        assert "Waiting for the configured log file" in output
+        assert "Monitoring ready" not in output
+        assert recorded_events() == []
+    else:
+        assert "Monitoring ready" in output
+        assert len(opened) == 1 and opened[0].closed
+        assert recorded_events() == [("ssh_failed_password", "192.0.2.10", FIRST_EVENT)]

@@ -4,12 +4,16 @@ from pathlib import Path
 from typing import BinaryIO
 
 
+class LogSourceError(OSError):
+    """The configured log cannot be followed with reliable file identity."""
+
+
 def file_identity(info: os.stat_result) -> str:
     """Use the filesystem's file ID with creation time where exposed."""
     if not stat.S_ISREG(info.st_mode):
-        raise OSError("Configured log input must be a regular file.")
+        raise LogSourceError("Configured log input must be a regular file.")
     if info.st_ino <= 0 or info.st_dev < 0:
-        raise OSError("Log filesystem does not expose a usable file identity.")
+        raise LogSourceError("Log filesystem does not expose a usable file identity.")
     birth = getattr(info, "st_birthtime_ns", None)
     if birth is None:
         # Windows Python versions before 3.12 expose creation time as ctime.

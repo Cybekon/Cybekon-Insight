@@ -1,6 +1,5 @@
 import os
 import sqlite3
-from dataclasses import astuple
 from datetime import datetime, timezone
 
 from src.checkpoints import Checkpoint, CheckpointError, Progress
@@ -38,6 +37,19 @@ _READ_CHECKPOINT = """
     SELECT source, identity, generation, byte_offset, anchor, skip_fragment, version
     FROM log_checkpoint WHERE slot = 1
 """
+_INSERT_CHECKPOINT = """
+    INSERT INTO log_checkpoint (
+        slot, source, identity, generation, byte_offset, anchor, skip_fragment, version
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(slot) DO NOTHING
+"""
+_UPDATE_CHECKPOINT = """
+    UPDATE log_checkpoint SET
+        source = ?, identity = ?, generation = ?, byte_offset = ?, anchor = ?,
+        skip_fragment = ?, version = ?
+    WHERE slot = 1 AND source = ? AND identity = ? AND generation = ?
+      AND byte_offset = ? AND anchor = ? AND skip_fragment = ? AND version = ?
+"""
 # Normalize historical UTC encodings without losing microsecond precision.
 _RETENTION_KEY = """
     CASE WHEN typeof(timestamp) = 'text'
@@ -66,6 +78,13 @@ def _utc_text(instant: datetime) -> str:
     if instant.utcoffset() is None:
         raise ValueError("Expected a timezone-aware timestamp")
     return instant.astimezone(timezone.utc).isoformat(sep=" ", timespec="microseconds")
+
+
+def _checkpoint_values(checkpoint: Checkpoint) -> tuple[str, str, str, int, str, bool, int]:
+    return (
+        checkpoint.source, checkpoint.identity, checkpoint.generation, checkpoint.offset,
+        checkpoint.anchor, checkpoint.skip_fragment, checkpoint.version,
+    )
 
 
 def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str, int]]:
@@ -170,21 +189,14 @@ class SecurityDB:
         return run_sqlite(self._uri, "checkpoint read", self._read_checkpoint)
 
     def _advance(self, connection: sqlite3.Connection, progress: Progress) -> None:
-        if self._read_checkpoint(connection) != progress.previous:
+        current = _checkpoint_values(progress.current)
+        if progress.previous is None:
+            cursor = connection.execute(_INSERT_CHECKPOINT, current)
+        else:
+            previous = _checkpoint_values(progress.previous)
+            cursor = connection.execute(_UPDATE_CHECKPOINT, current + previous)
+        if cursor.rowcount != 1:
             raise CheckpointError("Log checkpoint changed. Use one reader per state database.")
-        connection.execute(
-            """
-            INSERT INTO log_checkpoint (
-                slot, source, identity, generation, byte_offset, anchor, skip_fragment, version
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slot) DO UPDATE SET
-                source = excluded.source, identity = excluded.identity,
-                generation = excluded.generation, byte_offset = excluded.byte_offset,
-                anchor = excluded.anchor, skip_fragment = excluded.skip_fragment,
-                version = excluded.version
-            """,
-            astuple(progress.current),
-        )
 
     def advance_checkpoint(self, progress: Progress) -> None:
         run_sqlite(

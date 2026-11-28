@@ -76,9 +76,9 @@ class _Reader:
             print("[MONITOR] Replaced invalid UTF-8 in a complete log record.")
             return payload.decode("utf-8", errors="replace")
 
-    def records(self, chunk: bytes) -> Iterator[LogRecord]:
+    def records(self, chunk: bytes, stopping: Callable[[], bool]) -> Iterator[LogRecord]:
         start = 0
-        while start < len(chunk):
+        while start < len(chunk) and not stopping():
             newline = chunk.find(b"\n", start)
             end = len(chunk) if newline < 0 else newline + 1
             part = chunk[start:end]
@@ -127,7 +127,9 @@ def _resume(stream: BinaryIO, saved: Checkpoint) -> _Reader | None:
     return _Reader(stream, saved, head, tail)
 
 
-def _rotated_reader(path: Path, saved: Checkpoint) -> _Reader | None:
+def _rotated_reader(
+    path: Path, saved: Checkpoint, stopping: Callable[[], bool]
+) -> _Reader | None:
     try:
         siblings = os.scandir(path.parent)
     except FileNotFoundError:
@@ -139,6 +141,8 @@ def _rotated_reader(path: Path, saved: Checkpoint) -> _Reader | None:
     prefix = os.path.normcase(path.name + ".")
     with siblings:
         for entry in siblings:
+            if stopping():
+                return None
             if not os.path.normcase(entry.name).startswith(prefix):
                 continue
             sibling = Path(entry.path)
@@ -159,7 +163,8 @@ def _rotated_reader(path: Path, saved: Checkpoint) -> _Reader | None:
                 if reader is not None:
                     print(
                         "[MONITOR] Recovering the previous generation "
-                        f"at byte {saved.offset}."
+                        f"at byte {saved.offset}.",
+                        flush=True,
                     )
                     candidate.pop_all()  # The tailer now owns this descriptor.
                     return reader
@@ -188,46 +193,58 @@ def _new_reader(
     return _Reader(stream, checkpoint, head, tail)
 
 
+def _announce_ready(reader: _Reader) -> None:
+    print(f"[MONITOR] Monitoring ready at byte {reader.checkpoint.offset}.", flush=True)
+
+
 def _initial_reader(
     path: Path,
     source: str,
     saved: Checkpoint | None,
     advance: Callable[[Progress], None],
     pause: Callable[[float], None],
-) -> _Reader:
+    stopping: Callable[[], bool],
+) -> tuple[_Reader, bool] | None:
     same_source = saved if saved is not None and saved.source == source else None
     waiting = False
-    while True:
+    while not stopping():
         with ExitStack() as candidate:
             stream = _try_open(path)
             if stream is not None:
                 candidate.enter_context(stream)
+                if stopping():
+                    break
                 if same_source is not None:
                     reader = _resume(stream, same_source)
                     if reader is not None:
-                        print(f"[MONITOR] Resumed {path} at byte {same_source.offset}.")
+                        print(f"[MONITOR] Resumed at byte {same_source.offset}.")
+                        _announce_ready(reader)
                         candidate.pop_all()
-                        return reader
+                        return reader, True
 
             if same_source is not None and (stream is not None or not waiting):
-                rotated = _rotated_reader(path, same_source)
+                rotated = _rotated_reader(path, same_source, stopping)
                 if rotated is not None:
-                    return rotated
+                    return rotated, False
 
+            if stopping():
+                break
             if stream is not None:
                 if same_source is not None:
                     print("[MONITOR] Previous checkpoint is stale or its file is unavailable.")
                 reader = _new_reader(
                     stream, source, saved, advance, start_at_end=same_source is None
                 )
-                print(f"[MONITOR] Monitoring {path} from byte {reader.position}.")
+                if not stopping():
+                    _announce_ready(reader)
                 candidate.pop_all()
-                return reader
+                return reader, True
 
         if not waiting:
-            print(f"[MONITOR] Waiting for log file: {path}")
+            print("[MONITOR] Waiting for the configured log file.", flush=True)
             waiting = True
         pause(1)
+    return None
 
 
 def _path_identity(path: Path) -> str | None:
@@ -243,36 +260,50 @@ def tail_file(
     advance: Callable[[Progress], None],
     *,
     on_idle: Callable[[], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Generator[LogRecord, None, None]:
     """Follow one regular file. Callers commit each yielded progression before resuming."""
     path = Path(os.path.abspath(filename))
     source = os.path.normcase(str(path))
 
-    def pause(seconds: float) -> None:
-        if on_idle is not None:
-            on_idle()
-        time.sleep(seconds)
+    def stopping() -> bool:
+        return stop_requested is not None and stop_requested()
 
-    reader = _initial_reader(path, source, saved, advance, pause)
+    def pause(seconds: float) -> None:
+        if not stopping() and on_idle is not None:
+            on_idle()
+        if not stopping():
+            time.sleep(seconds)
+
+    initial = _initial_reader(path, source, saved, advance, pause, stopping)
+    if initial is None:
+        return
+    reader, active = initial
     waiting = False
     try:
-        while True:
+        while not stopping():
             if not reader.continuous():
                 print("[MONITOR] Log truncation or rewrite detected. Restarting from byte zero.")
                 if reader.incomplete:
                     print("[MONITOR] Discarded an incomplete record after truncation or rewrite.")
                 reader = _new_reader(reader.stream, source, reader.checkpoint, advance)
+                if active:
+                    _announce_ready(reader)
 
             chunk = reader.read_chunk()
             if chunk:
                 if not reader.incomplete or reader.continuous():
-                    yield from reader.records(chunk)
+                    yield from reader.records(chunk, stopping)
                 continue
 
             identity = _path_identity(path)
             if identity is None:
+                active = False
                 if not waiting:
-                    print(f"[MONITOR] Waiting for {path}; keeping the previous file open.")
+                    print(
+                        "[MONITOR] Waiting for the configured log; keeping the previous file open.",
+                        flush=True,
+                    )
                     waiting = True
                 pause(1)
                 continue
@@ -289,7 +320,7 @@ def tail_file(
                             chunk = reader.read_chunk()
                             if chunk:
                                 if not reader.incomplete or reader.continuous():
-                                    yield from reader.records(chunk)
+                                    yield from reader.records(chunk, stopping)
                                 continue
                             if reader.incomplete:
                                 print("[MONITOR] Discarded an incomplete record at rotation.")
@@ -297,11 +328,16 @@ def tail_file(
                             reader.stream.close()
                             reader = next_reader
                             candidate.pop_all()
-                            print(f"[MONITOR] Following replacement log from byte zero: {path}")
+                            print("[MONITOR] Following replacement log from byte zero.")
+                            _announce_ready(reader)
+                            active = True
                             waiting = False
                             continue
-            elif waiting:
-                print(f"[MONITOR] Configured log path reappeared: {path}")
+            elif not active:
+                if waiting:
+                    print("[MONITOR] Configured log path reappeared.")
+                _announce_ready(reader)
+                active = True
                 waiting = False
 
             pause(0.1)
