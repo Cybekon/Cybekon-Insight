@@ -1,9 +1,9 @@
 # Cybekon Insight Community
 
 Cybekon Insight monitors a local log file for suspicious patterns, records
-matching events in SQLite, and reports when a source address reaches a
-configurable threshold. The included heuristics cover some SSH failed logins,
-invalid users, SQL injection patterns, and directory traversal patterns.
+matching events in SQLite, and reports when a source address and rule family
+reach a configurable threshold. The heuristics cover some SSH failed
+logins, invalid users, SQL injection patterns, and directory traversal patterns.
 
 ## Run the monitor
 
@@ -22,8 +22,8 @@ cp .env.example .env
 
 Set `LOG_FILE_PATH` in `.env` to a readable log file. The example uses
 `/var/log/auth.log` on Linux. Set `THRESHOLD` to a positive integer. The
-monitor counts matches for one source address within five minutes and reports
-when the count reaches that threshold. It defaults to five.
+monitor counts observations per address and rule family in a five-minute
+window. The threshold defaults to five.
 
 ```bash
 python main.py
@@ -41,7 +41,7 @@ Set `LOG_FILE_PATH` to the file you want to monitor. The monitor recognizes
 the following layouts from their record structure.
 
 - **OpenSSH authentication logs.** Supports classic syslog timestamps or
-  ISO 8601 timestamps with a timezone, followed by a host and the `sshd` or
+  ISO 8601 timestamps, followed by a host and the `sshd` or
   `sshd-session` service name with an optional PID. Complete OpenSSH messages
   without a syslog prefix are also supported. The rules report `Failed password`
   and `Invalid user` messages with a single-token username and a literal source
@@ -49,8 +49,9 @@ the following layouts from their record structure.
   messages may omit it. Successful authentication and unrelated SSH messages
   produce no detection event.
 - **Apache and Nginx access logs.** Supports Common and Combined layouts with
-  the source address first, a quoted HTTP request with a path starting with `/`,
-  a status code and a response size. Combined records also include a quoted
+  the source address first, a bracketed timestamp with a numeric offset, a
+  quoted HTTP request with a path starting with `/`, a status code and a
+  response size. Combined records also include a quoted
   referrer and user agent. Custom layouts, including added proxy columns, and
   structured JSON or web error logs are outside this format support.
 
@@ -87,9 +88,48 @@ attacker identity. A detection is a suspicious indicator for review.
 
 Unsupported, malformed and benign records produce no detection event.
 New events keep the source record text as read, with line endings removed
-and invalid UTF-8 bytes replaced. Existing SQLite rows keep their stored
-values. The five-minute threshold uses ingestion time and counts all
-recorded detection categories for each source address together.
+and invalid UTF-8 bytes replaced.
+
+## Correlation and event times
+
+Each observation records the rule, rule family, canonical source address,
+log source type, original evidence, UTC ingestion time, and reported
+occurrence time when the record provides an unambiguous value.
+
+| Detection rule | Rule family |
+| --- | --- |
+| `ssh_failed_password`, `invalid_user` | `ssh_authentication` |
+| `sql_injection_attempt` | `web_sql_injection` |
+| `directory_traversal` | `web_directory_traversal` |
+
+The monitor counts observations for each canonical address and rule family
+independently. Each new observation counts in the five-minute window
+`(ingested_at - 5 minutes, ingested_at]`. An observation exactly five minutes
+old is excluded. The upper endpoint is included. A threshold message means
+the configured count was met or exceeded for that family.
+
+The monitor captures ingestion time once per observation from the machine's
+UTC wall clock. It records a valid, explicitly offset SSH or access log time
+as reported occurrence time in UTC. Bare SSH messages, classic syslog with
+an incomplete timestamp, timestamps without a usable offset, and malformed
+timestamps in a recognized layout leave occurrence time empty. A negative
+zero offset also leaves it empty. New timestamps use microsecond precision.
+Delayed, out-of-order and future reported times are evidence only. The source
+clock has no role in the count. Local clock adjustments can affect the window.
+
+Identical log messages can represent separate attempts, so each ingestion
+counts independently. These formats provide no reliable record identity.
+Replayed or reprocessed records can count again. Replay detection will
+require a way to identify and track records across reads and restarts.
+
+## Local database compatibility
+
+On startup SQLite adds nullable rule-family, log-source, and occurrence-time
+fields and a correlation index to an existing database. Legacy events keep
+their IDs, stored timestamps, rules, addresses, and evidence. They are
+available for review and excluded from the new threshold because their
+correlation metadata is missing. New observations enter the threshold as
+they are recorded.
 
 ## Response modes
 

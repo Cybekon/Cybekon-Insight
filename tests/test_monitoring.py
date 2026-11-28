@@ -3,16 +3,16 @@ import socket
 import sqlite3
 import subprocess
 from contextlib import closing
-from http.client import HTTPSConnection
+from datetime import datetime, timezone
+from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import dotenv
 import pytest
-import requests
 
-from src import blocker, monitor
+from src import blocker, correlation, monitor
 
 
 ENTRY_POINT = Path(__file__).resolve().parents[1] / "main.py"
@@ -31,6 +31,9 @@ def isolated_monitor(tmp_path, monkeypatch):
     monkeypatch.delenv("RESPONSE_MODE", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN", "synthetic-telegram-marker")
     monkeypatch.setenv("CHAT_ID", "synthetic-chat-marker")
+    monkeypatch.setattr(
+        correlation, "utc_now", lambda: datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
+    )
 
     load_dotenv = Mock()
     spawn = Mock(side_effect=AssertionError("Subprocess execution is forbidden"))
@@ -39,11 +42,13 @@ def isolated_monitor(tmp_path, monkeypatch):
     network = Mock(side_effect=AssertionError("DNS and socket connections are forbidden"))
     monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
     monkeypatch.setattr(subprocess, "Popen", spawn)
-    monkeypatch.setattr(requests.Session, "request", request)
+    monkeypatch.setattr(HTTPConnection, "request", request)
     monkeypatch.setattr(HTTPSConnection, "request", https_request)
     monkeypatch.setattr(socket, "getaddrinfo", network)
     monkeypatch.setattr(socket, "gethostbyname", network)
     monkeypatch.setattr(socket.socket, "connect", network)
+    monkeypatch.setattr(socket.socket, "connect_ex", network)
+    monkeypatch.setattr(socket.socket, "sendto", network)
 
     yield log_path
 
@@ -159,31 +164,36 @@ def test_invalid_source_is_discarded_before_recording_or_simulation(
 
 
 @pytest.mark.parametrize(
-    ("ssh_source", "web_source", "canonical"),
+    ("ssh_source", "other_form", "canonical"),
     [
         ("2001:0DB8:0000:0000:0000:0000:0000:0010", "2001:db8::10", "2001:db8::10"),
         ("::ffff:192.0.2.10", "192.0.2.10", "192.0.2.10"),
     ],
 )
-def test_equivalent_sources_share_a_threshold_and_keep_original_evidence(
-    ssh_source, web_source, canonical, isolated_monitor, monkeypatch, capsys
+def test_equivalent_sources_share_only_their_rule_family_threshold(
+    ssh_source, other_form, canonical, isolated_monitor, monkeypatch, capsys
 ):
     monkeypatch.setenv("RESPONSE_MODE", "simulate")
     ssh = f"Oct  2 10:11:12 host sshd[42]: Invalid user bob from {ssh_source} port 2201"
-    web_start = f'{web_source} - - [02/Oct/2026:10:11:12 +0000]'
+    web_start = f'{other_form} - - [02/Oct/2026:10:11:12 +0000]'
     benign = f'{web_start} "GET /index HTTP/1.1" 200 42 "-" "UNION SELECT"'
     suspicious = f'{web_start} "GET /files/../example.txt HTTP/1.1" 404 0'
-    append_at_first_poll(monkeypatch, isolated_monitor, [ssh, benign, suspicious])
+    related = f"Failed password for alice from {other_form} port 2200 ssh2"
+    append_at_first_poll(monkeypatch, isolated_monitor, [ssh, benign, suspicious, related])
 
     assert run_entry_point() == 0
 
     output = capsys.readouterr().out
-    assert f"Suspicious events for {canonical}: 1/2" in output
+    assert f"Suspicious events for {canonical}: 1/2 (ssh_authentication)" in output
+    assert f"Suspicious events for {canonical}: 1/2 (web_directory_traversal)" in output
+    assert f"Suspicious events for {canonical}: 2/2 (ssh_authentication)" in output
+    assert f"threshold reached for {canonical}. Rule family: ssh_authentication." in output
     assert output.count(f"Suspicious activity threshold reached for {canonical}.") == 1
     assert f"Simulated block for {canonical}. No firewall rule was applied." in output
     assert recorded_events() == [
         ("invalid_user", canonical, ssh),
         ("directory_traversal", canonical, suspicious),
+        ("ssh_failed_password", canonical, related),
     ]
 
 

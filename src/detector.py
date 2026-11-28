@@ -1,6 +1,7 @@
 import re
 from urllib.parse import parse_qsl, unquote
 
+from src.events import DetectionEvent
 from src.log_parser import parse_ssh, parse_web
 
 
@@ -29,7 +30,14 @@ def _web_rule(target: str) -> str | None:
 
 class DetectionEngine:
     def analyze(self, line: str | None) -> dict[str, str] | None:
-        """Return evidence for a suspicious record in a supported layout."""
+        """Return the original rule, address and evidence mapping."""
+        event = self.detect(line)
+        if event is None:
+            return None
+        return {"rule": event.rule, "ip": event.ip, "message": event.message}
+
+    def detect(self, line: str | None) -> DetectionEvent | None:
+        """Return a structured observation from a supported log layout."""
         if not line:
             return None
         message = line.rstrip("\r\n")
@@ -38,14 +46,14 @@ class DetectionEngine:
         ssh = parse_ssh(record)
         if ssh is not None:
             rule = _SSH_RULES.get(ssh.action)
-            source = ssh.source
-        else:
-            request = parse_web(record)
-            if request is None:
+            if rule is None:
                 return None
-            rule = _web_rule(request.target)
-            source = request.source
+            return DetectionEvent(rule, ssh.source, message, "openssh", ssh.occurred_at)
 
+        request = parse_web(record)
+        if request is None:
+            return None
+        rule = _web_rule(request.target)
         if rule is None:
             return None
-        return {"rule": rule, "ip": source, "message": message}
+        return DetectionEvent(rule, request.source, message, "web_access", request.occurred_at)

@@ -2,6 +2,7 @@ from dotenv import load_dotenv
 
 from src.blocker import simulate_block
 from src.config import load_config
+from src.correlation import WINDOW_MINUTES, correlate
 from src.database import SecurityDB
 from src.detector import DetectionEngine
 from src.monitor import tail_file
@@ -17,30 +18,34 @@ def main() -> int:
     log_path = config["log_path"]
     threshold = config["threshold"]
     response_mode = config["response_mode"]
-    window_minutes = 5
 
     print(f"Log file: {log_path}")
-    print(f"Suspicious activity threshold: {threshold} events in {window_minutes} minutes")
+    print(
+        f"Suspicious activity threshold: {threshold} events per rule family "
+        f"in {WINDOW_MINUTES} minutes"
+    )
     print(f"Response mode: {response_mode}")
 
-    db = SecurityDB()
     engine = DetectionEngine()
 
     try:
+        db = SecurityDB()
         for line in tail_file(log_path):
-            result = engine.analyze(line)
-            if result is None:
+            event = engine.detect(line)
+            if event is None:
                 continue
 
-            ip = result["ip"]
-            db.save_alert(result)
-            event_count = db.get_ip_count(ip, minutes=window_minutes)
-            print(f"[DETECTOR] Suspicious events for {ip}: {event_count}/{threshold}")
+            decision = correlate(event, threshold, db.record_and_count)
+            ip = event.ip
+            print(
+                f"[DETECTOR] Suspicious events for {ip}: "
+                f"{decision.count}/{decision.threshold} ({event.family})"
+            )
 
-            if event_count < threshold:
+            if not decision.reached:
                 continue
 
-            print(f"[ALERT] Suspicious activity threshold reached for {ip}.")
+            print(f"[ALERT] Suspicious activity threshold reached for {ip}. Rule family: {event.family}.")
             if response_mode == "monitor":
                 print("[RESPONSE] Monitoring only. Firewall action skipped.")
             elif simulate_block(ip) == "simulated":
