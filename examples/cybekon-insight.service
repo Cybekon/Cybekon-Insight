@@ -1,0 +1,29 @@
+[Unit]
+Description=Cybekon Insight Community monitor
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=cybekon-insight
+Group=cybekon-insight
+EnvironmentFile=/etc/cybekon-insight/monitor.conf
+Environment=PYTHON_DOTENV_DISABLED=1
+StateDirectory=cybekon-insight
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/cybekon-insight
+ExecStart=/opt/cybekon-insight/.venv/bin/python -B -u /opt/cybekon-insight/main.py
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import sqlite3
 import sys
 from contextlib import closing, redirect_stdout
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 from functools import partial
 from math import ceil
 from pathlib import Path
+from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter, process_time
 
@@ -27,10 +29,14 @@ WORKLOADS = {
     "mixed": (800, 2),
     "suspicious": (800, 1),
     "burst": (1600, 2),
+    "sustained": (12_000, 2),
 }
 IDLE_SECONDS = 2.0
 BATCH_LINES = 100
 DEADLINE_SECONDS = 20.0
+SUSTAINED_SECONDS = 60
+SUSTAINED_BATCH_INTERVAL = 0.5
+MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
 class WorkloadComplete(Exception):
@@ -68,6 +74,8 @@ def retention_sample(db: SecurityDB) -> float:
 
 def benchmark(workload: str, directory: Path) -> dict:
     total, suspicious_every = WORKLOADS[workload]
+    sustained = workload == "sustained"
+    deadline = SUSTAINED_SECONDS + DEADLINE_SECONDS if sustained else DEADLINE_SECONDS
     expected_alerts = []
     lines = []
     for index in range(total):
@@ -91,6 +99,8 @@ def benchmark(workload: str, directory: Path) -> dict:
     appended_at = []
     generations = set()
     processed = 0
+    rss_samples = []
+    next_rss_sample = SUSTAINED_SECONDS // 2
 
     def advance(progress):
         started = perf_counter()
@@ -98,8 +108,9 @@ def benchmark(workload: str, directory: Path) -> dict:
         checkpoint_times.append(perf_counter() - started)
 
     def feed():
+        nonlocal next_rss_sample
         elapsed = perf_counter() - start
-        if elapsed > DEADLINE_SECONDS:
+        if elapsed > deadline:
             raise RuntimeError("Benchmark time limit exceeded.")
         maintenance.run_if_due()
         if total == 0:
@@ -107,6 +118,12 @@ def benchmark(workload: str, directory: Path) -> dict:
                 raise WorkloadComplete
             return
         first = len(appended_at)
+        if sustained:
+            if elapsed >= next_rss_sample:
+                rss_samples.append(rss_kib())
+                next_rss_sample += 1
+            if elapsed < first // BATCH_LINES * SUSTAINED_BATCH_INTERVAL:
+                return
         if first == total:
             raise WorkloadComplete
         end = total if workload == "burst" else min(first + BATCH_LINES, total)
@@ -126,7 +143,7 @@ def benchmark(workload: str, directory: Path) -> dict:
     try:
         with closing(tail_file(str(path), None, advance, on_idle=feed)) as records:
             for record in records:
-                if perf_counter() - start > DEADLINE_SECONDS:
+                if perf_counter() - start > deadline:
                     raise RuntimeError("Benchmark time limit exceeded.")
                 maintenance.run_if_due()
                 if (
@@ -165,6 +182,10 @@ def benchmark(workload: str, directory: Path) -> dict:
         or (workload == "mixed" and len(generations) != 2)
     ):
         raise RuntimeError("Benchmark completeness verification failed.")
+    schedule_slip_ms = None
+    if sustained:
+        final_batch_due = start + (total // BATCH_LINES - 1) * SUSTAINED_BATCH_INTERVAL
+        schedule_slip_ms = round((appended_at[-1] - final_batch_due) * 1000, 3)
     return {
         "workload": workload,
         "records": processed,
@@ -174,6 +195,8 @@ def benchmark(workload: str, directory: Path) -> dict:
         "cpu_percent_one_core": round(100 * cpu / elapsed, 2),
         "rss_end_kib": resident,
         "peak_rss_kib": peak,
+        "second_half_rss_median_kib": median(rss_samples) if rss_samples else None,
+        "last_batch_schedule_slip_ms": schedule_slip_ms,
         "records_per_second": round(processed / elapsed, 1),
         "detect_p95_us": p95(detection_times, 1_000_000),
         "observation_commit_p95_ms": p95(observation_times, 1000),
@@ -187,16 +210,26 @@ def benchmark(workload: str, directory: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workload", choices=WORKLOADS)
+    parser.add_argument("--directory", type=Path, help="Parent directory for temporary benchmark state.")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Run this benchmark on Linux or Ubuntu WSL2.")
-    with TemporaryDirectory(prefix="cybekon-benchmark-") as temporary:
+    if args.directory is not None and not args.directory.is_dir():
+        parser.error("The benchmark parent directory must already exist.")
+    with TemporaryDirectory(prefix="cybekon-benchmark-", dir=args.directory) as temporary:
+        directory = Path(temporary)
+        free_before = shutil.disk_usage(directory).free
+        if free_before < MIN_FREE_BYTES:
+            parser.error("The benchmark needs at least 64 MiB of free space.")
         with open(os.devnull, "w") as sink, redirect_stdout(sink):
-            result = benchmark(args.workload, Path(temporary))
+            result = benchmark(args.workload, directory)
+        free_after = shutil.disk_usage(directory).free
     print(json.dumps({
         "python": platform.python_version(),
         "sqlite": sqlite3.sqlite_version,
         "kernel": platform.release(),
+        "free_before_bytes": free_before,
+        "free_after_bytes": free_after,
         **result,
     }, sort_keys=True))
 

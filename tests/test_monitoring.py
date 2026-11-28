@@ -1,4 +1,5 @@
 import errno
+import os
 import runpy
 import signal
 import socket
@@ -397,3 +398,43 @@ def test_linux_sigterm_stops_cleanly_and_restores_handler(
         assert "Monitoring ready" in output
         assert len(opened) == 1 and opened[0].closed
         assert recorded_events() == [("ssh_failed_password", "192.0.2.10", FIRST_EVENT)]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0,
+    reason="requires unprivileged Linux filesystem permissions",
+)
+@pytest.mark.parametrize(
+    ("restricted_path", "mode", "diagnostic"),
+    [
+        ("log", 0o000, "access denied"),
+        ("directory", 0o500, "access denied"),
+        ("database", 0o400, "SQLite cannot open writable state"),
+    ],
+)
+def test_unprivileged_linux_permission_failures(
+    restricted_path, mode, diagnostic, isolated_monitor, capsys
+):
+    if restricted_path == "log":
+        path = isolated_monitor
+    elif restricted_path == "directory":
+        path = DATABASE.parent
+        path.mkdir(mode=0o700)
+    else:
+        SecurityDB()
+        path = DATABASE
+    original_mode = path.stat().st_mode & 0o777
+    original_data = path.read_bytes() if restricted_path == "database" else None
+
+    path.chmod(mode)
+    try:
+        assert run_entry_point() == 1
+    finally:
+        path.chmod(original_mode)
+
+    output = capsys.readouterr().out
+    assert diagnostic in output
+    assert "Monitoring ready" not in output
+    assert str(isolated_monitor.parent) not in output
+    if original_data is not None:
+        assert path.read_bytes() == original_data

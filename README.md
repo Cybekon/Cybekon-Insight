@@ -56,6 +56,49 @@ observations. Operational diagnostics omit configured paths, raw matching
 records, and underlying I/O exception text. Keep console access scoped to
 operators because the canonical addresses can still be sensitive.
 
+## Linux service operation
+
+Use a dedicated unprivileged account on a Linux host with Python 3.10 or
+later, a compatible systemd version, and a trusted local filesystem for
+SQLite and its sidecars. Keep the installed code and Python environment
+read-only to the service. Give the account read access only to the selected
+log and its rotated files, with traversal access to their parent directories.
+Recovery of a previous generation may also need permission to list the log
+directory. Arrange for the same access on replacement files. A dedicated
+log destination or a narrowly scoped group grant can provide this access.
+The account needs write access to its own persistent state directory.
+Monitoring requires no sudo, firewall capabilities, or IP connectivity.
+
+The [systemd example](examples/cybekon-insight.service) shows a system
+service for operator review. It assumes an existing `cybekon-insight`
+account and group, an installation at `/opt/cybekon-insight`, and an
+operator-managed `/etc/cybekon-insight/monitor.conf` with environment
+assignments such as these:
+
+```ini
+LOG_FILE_PATH=/var/log/cybekon/input.log
+THRESHOLD=5
+RESPONSE_MODE=monitor
+```
+
+Use a source matching a supported format and keep the log outside the
+service's private home and temporary directories. The unit uses
+`/var/lib/cybekon-insight` for its working directory and keeps state there
+across restarts. Its restart policy retries operational failures within
+the start limit. Correct invalid configuration before restarting.
+`Type=exec` reports successful execution of Python, which can occur while
+the application is waiting for its log. Check the application's
+`Monitoring ready` message and use restricted access for service logs.
+
+Transient WSL2 user units exercised these sandbox settings with
+`ProtectHome=read-only` and an explicitly writable scratch directory.
+On the intended host, verify the system unit's dedicated identity,
+`ProtectHome=yes`, managed state directory and rotated-log access.
+Use a synthetic log to check waiting and readiness, then rotate it and
+verify restart from the stored checkpoint. Test exit status 2 for invalid
+settings, status 1 for an unreadable log, and clean SIGTERM while waiting
+and active.
+
 ## Log startup, rotation and restart
 
 - **First open.** Monitoring starts at EOF on the first readable open of a
@@ -320,25 +363,33 @@ in place of `python` when the environment is inactive.
 ## Reproduce the bounded monitor benchmark
 
 From the repository root on Linux or Ubuntu WSL2, run each workload in
-a fresh process. Choose a local Linux filesystem for the temporary data.
+a fresh process. For persistent-storage measurements, replace the example
+directory with an existing writable path on a local persistent Linux
+filesystem. Check the filesystem type before running.
 
 ```sh
-for workload in idle benign mixed suspicious burst; do
-    python -B -m benchmarks.monitor_baseline "$workload"
+for workload in idle benign mixed suspicious burst sustained; do
+    python -B -m benchmarks.monitor_baseline "$workload" --directory /path/to/benchmark-parent
 done
 ```
 
 The harness uses synthetic SSH records and a temporary SQLite database.
 It measures two seconds of idle polling, paced 800-record workloads
 with 5%, 50% or 100% observations, and a 1,600-record burst with 50%
-observations. The mixed run renames the log with 25 unread records on
-the old handle. Every run checks record order, persisted observations
-and the final checkpoint.
+observations. The sustained workload schedules 100 records every half
+second for one minute, with 50% observations. It appends batches during
+idle callbacks, so processing delays can defer a scheduled batch. The
+output reports the final batch's schedule delay separately from
+append-to-commit latency. The mixed run renames the log with 25 unread
+records on the old handle. Every run checks record order, persisted
+observations and the final checkpoint. The harness requires 64 MiB of
+free space and deletes its temporary data after the run.
 
 The output reports wall time, process CPU as a share of one logical CPU,
-resident and peak memory, throughput, latency percentiles, and database
-growth before a separate 500-row retention sample. Repeat runs and
-compare medians on the same machine. Console output and service-manager
-overhead are outside the measurement. Results depend on polling cadence,
-storage and workload, and a single machine cannot establish deployment
-capacity.
+resident and peak memory, throughput, latency percentiles, free space,
+and database growth before a separate 500-row retention sample. The
+sustained workload also samples resident memory in its second half.
+Repeat runs and compare medians on the same filesystem and machine.
+Console output and service-manager overhead are outside the measurement.
+Results depend on polling cadence, storage and workload. Use longer
+measurements on the intended host to evaluate deployment capacity.
