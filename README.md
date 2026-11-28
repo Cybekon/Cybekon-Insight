@@ -30,10 +30,48 @@ python main.py
 ```
 
 Press Ctrl+C to stop. The monitor reads new lines from the end of the selected
-file and saves matching events to `db/security_events.db` relative to the
-working directory. Use a working directory with access restricted to the
-monitoring account because the database contains the original matching record
-text.
+file on first open and saves matching events to `db/security_events.db`
+relative to the working directory. Use a working directory with access
+restricted to the monitoring account. The database contains original matching
+record text and the local checkpoint.
+
+## Log startup, rotation and restart
+
+- **First open.** Monitoring starts at EOF on the first readable open of a
+  configured path, including after waiting for it to appear. Existing bytes
+  and any continuation of a line already incomplete at EOF are skipped.
+- **Restart.** A valid checkpoint resumes at its committed byte position.
+  The reader checks the filesystem's device and file identifiers, creation
+  time where available, and a digest of bounded samples at the start of the
+  file and before the saved position. When the configured path points to a
+  different file, restart recovery can finish the previous generation from
+  an uncompressed sibling named `<filename>.*` that matches those checks.
+  If the checkpoint is stale or that file is unavailable, the monitor
+  reports the condition and reads the configured file from byte zero.
+- **Rotation and replacement.** During monitoring a temporarily missing path
+  is retried. The reader keeps the old handle, drains it to observed EOF and
+  reads the replacement from byte zero. An incomplete line on the old handle
+  is discarded with a diagnostic at the switch. A shrink or a change in the
+  sampled bytes can trigger a rewind to zero on the same file.
+- **File and process limits.** Use a regular file on a local filesystem with
+  stable file identifiers and a trusted log directory. On Windows, the reader
+  opens with read, write and delete sharing. Some Windows rotation tools
+  cannot overwrite an open destination. Rename the old file aside before
+  creating its replacement. A missing path is retried with a delay. Log
+  permission errors and unexpected file or state errors stop with exit code
+  1. Ctrl+C closes the handle and exits normally.
+
+The monitor accepts LF and CRLF records up to 64 KiB, including the line
+ending. It waits for a complete line before detection and reports invalid
+UTF-8 replacement. An oversized record is skipped through its line ending
+with a diagnostic. A line still incomplete at shutdown has no new committed
+position. Recovery can complete it if the same file remains readable.
+
+Recovery depends on the bytes still being available. Late writes after
+switching away from a rotated file, multiple rotations between polls,
+compressed or removed old files, and copy-truncate races can leave gaps.
+A rewrite that restores the prior size and sampled bytes can escape
+detection. A stale-checkpoint rewind may repeat earlier observations.
 
 ## Supported log formats
 
@@ -117,10 +155,10 @@ zero offset also leaves it empty. New timestamps use microsecond precision.
 Delayed, out-of-order and future reported times are evidence only. The source
 clock has no role in the count. Local clock adjustments can affect the window.
 
-Identical log messages can represent separate attempts, so each ingestion
-counts independently. These formats provide no reliable record identity.
-Replayed or reprocessed records can count again. Replay detection will
-require a way to identify and track records across reads and restarts.
+Identical messages at different byte positions count independently.
+Resume from a validated checkpoint skips records already committed in
+that generation. Copied records and records revisited after a rewind can
+count again.
 
 ## Local database compatibility
 
@@ -130,6 +168,19 @@ their IDs, stored timestamps, rules, addresses, and evidence. They are
 available for review and excluded from the new threshold because their
 correlation metadata is missing. New observations enter the threshold as
 they are recorded.
+
+SQLite also creates one versioned checkpoint row for the active log path.
+It stores file identity, generation, byte offset, the digest and a flag for
+an incomplete first-run line. Use one monitor process per database. A
+different configured path starts a fresh checkpoint in the same slot. A
+malformed checkpoint or unsupported checkpoint version stops monitoring
+with an error. There are no new configuration settings.
+
+For a suspicious record, SQLite computes correlation and commits the
+observation and checkpoint in one transaction. Benign records advance
+the checkpoint without creating an observation. A failed transaction
+leaves that record eligible for retry. Console reporting follows the commit,
+so an interruption can leave a stored observation without its console message.
 
 ## Response modes
 
@@ -155,9 +206,8 @@ contain the old token as sensitive.
 
 - Linux is the intended deployment platform. Use a log file that matches
   one of the documented layouts.
-- Monitoring starts at the end of one file and waits for a line ending
-  before processing a new record. Restart the monitor after log rotation.
-  Existing lines are skipped at startup.
+- The monitor follows one configured path. Multiple files and compressed
+  log recovery are outside the supported workflows.
 - The local database retains original matching records and currently has no
   automatic retention policy.
 

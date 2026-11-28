@@ -13,6 +13,7 @@ import dotenv
 import pytest
 
 from src import blocker, correlation, monitor
+from src.database import SecurityDB
 
 
 ENTRY_POINT = Path(__file__).resolve().parents[1] / "main.py"
@@ -220,3 +221,57 @@ def test_tailer_waits_for_record_end_and_does_not_join_invalid_address_bytes(
     assert recorded_events() == [
         ("invalid_user", "192.0.2.100", "Invalid user bob from 192.0.2.100 port 2201  "),
     ]
+
+
+def test_permission_failure_exits_with_guidance_without_claiming_readiness(
+    isolated_monitor, monkeypatch, capsys
+):
+    def deny(_path):
+        raise PermissionError("synthetic log access denied")
+
+    monkeypatch.setattr(monitor, "open_log", deny)
+
+    assert run_entry_point() == 1
+    output = capsys.readouterr().out
+    assert "synthetic log access denied" in output
+    assert "monitoring account" in output
+    assert "[MONITOR] Monitoring" not in output
+
+
+def test_state_initialization_failure_exits_before_opening_log(
+    isolated_monitor, monkeypatch, capsys
+):
+    def fail_setup(_db):
+        raise sqlite3.OperationalError("synthetic state setup failure")
+
+    opening = Mock(side_effect=AssertionError("State setup failed before log access"))
+    monkeypatch.setattr(SecurityDB, "setup_db", fail_setup)
+    monkeypatch.setattr(monitor, "open_log", opening)
+
+    assert run_entry_point() == 1
+    output = capsys.readouterr().out
+    assert "synthetic state setup failure" in output
+    assert "[MONITOR] Monitoring" not in output
+    opening.assert_not_called()
+
+
+def test_unexpected_loop_failure_exits_and_closes_log_handle(
+    isolated_monitor, monkeypatch, capsys
+):
+    opened = []
+    actual_open = monitor.open_log
+
+    def track(path):
+        stream = actual_open(path)
+        opened.append(stream)
+        return stream
+
+    def fail_probe(_path):
+        raise OSError("synthetic polling failure")
+
+    monkeypatch.setattr(monitor, "open_log", track)
+    monkeypatch.setattr(monitor, "_path_identity", fail_probe)
+
+    assert run_entry_point() == 1
+    assert "synthetic polling failure" in capsys.readouterr().out
+    assert len(opened) == 1 and opened[0].closed

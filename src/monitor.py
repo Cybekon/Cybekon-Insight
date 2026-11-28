@@ -1,32 +1,295 @@
-import time
 import os
+import stat
+import time
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from pathlib import Path
+from typing import BinaryIO
+from uuid import uuid4
+
+from src.checkpoints import Checkpoint, Progress
+from src.log_files import file_identity, open_log
 
 
-def tail_file(filename):
-    # If there is no file, stay on standby at the system's helm instead of shutting down
-    if not os.path.exists(filename):
-        print(f"[*] [MONITOR] Waiting for log file to be created: {filename}")
-        while not os.path.exists(filename):
-            time.sleep(1)
+MAX_RECORD_BYTES = 64 * 1024
+_READ_BYTES = 16 * 1024
+_ANCHOR_BYTES = 256
 
-    try:
-        # Keep undecodable bytes visible so they cannot turn an invalid token into a valid one.
-        with open(filename, 'r', encoding='utf-8', errors='replace') as f:
-            f.seek(0, os.SEEK_END)
 
-            fragments = []
-            while True:
-                line = f.readline()
-                if not line:
-                    time.sleep(0.1)  # do not tire the processor
-                    continue
-                fragments.append(line)
-                if line.endswith('\n'):
-                    yield ''.join(fragments).removesuffix('\n')
-                    fragments.clear()
+@dataclass(frozen=True)
+class LogRecord:
+    text: str | None
+    progress: Progress
 
-    except PermissionError:
-        print(
-            f"[-] [ERROR] Permission denied for file: {filename}. "
-            "Grant the monitoring account read access to the file."
+
+def _anchors(stream: BinaryIO, offset: int) -> tuple[bytes, bytes]:
+    size = min(offset, _ANCHOR_BYTES)
+    stream.seek(0)
+    head = stream.read(size)
+    if offset <= _ANCHOR_BYTES:
+        return head, head
+    stream.seek(offset - size)
+    return head, stream.read(size)
+
+
+def _digest(head: bytes, tail: bytes) -> str:
+    return sha256(head + tail).hexdigest()
+
+
+class _Reader:
+    def __init__(self, stream: BinaryIO, checkpoint: Checkpoint, head: bytes, tail: bytes):
+        self.stream = stream
+        self.checkpoint = checkpoint
+        self.position = checkpoint.offset
+        self.head = head
+        self.tail = tail
+        self.pending = bytearray()
+        self.oversized = False
+
+    @property
+    def incomplete(self) -> bool:
+        return self.position != self.checkpoint.offset or bool(self.checkpoint.skip_fragment)
+
+    def continuous(self) -> bool:
+        return (
+            os.fstat(self.stream.fileno()).st_size >= self.position
+            and _anchors(self.stream, self.position) == (self.head, self.tail)
         )
+
+    def read_chunk(self) -> bytes:
+        self.stream.seek(self.position)
+        return self.stream.read(_READ_BYTES)
+
+    def _record_text(self) -> str | None:
+        if self.checkpoint.skip_fragment:
+            print("[MONITOR] Skipped the continuation of a pre-existing partial record.")
+            return None
+        if self.oversized:
+            print(f"[MONITOR] Skipped a record exceeding {MAX_RECORD_BYTES} bytes.")
+            return None
+        payload = self.pending[:-1].removesuffix(b"\r")
+        try:
+            return payload.decode("utf-8")
+        except UnicodeDecodeError:
+            print("[MONITOR] Replaced invalid UTF-8 in a complete log record.")
+            return payload.decode("utf-8", errors="replace")
+
+    def records(self, chunk: bytes) -> Iterator[LogRecord]:
+        start = 0
+        while start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            end = len(chunk) if newline < 0 else newline + 1
+            part = chunk[start:end]
+            self.position += len(part)
+            self.head = (self.head + part[:_ANCHOR_BYTES])[:_ANCHOR_BYTES]
+            self.tail = (self.tail + part[-_ANCHOR_BYTES:])[-_ANCHOR_BYTES:]
+            if not self.checkpoint.skip_fragment and not self.oversized:
+                if len(self.pending) + len(part) <= MAX_RECORD_BYTES:
+                    self.pending.extend(part)
+                else:
+                    self.pending.clear()
+                    self.oversized = True
+
+            if newline >= 0:
+                next_checkpoint = replace(
+                    self.checkpoint,
+                    offset=self.position,
+                    anchor=_digest(self.head, self.tail),
+                    skip_fragment=False,
+                )
+                yield LogRecord(self._record_text(), Progress(self.checkpoint, next_checkpoint))
+                self.checkpoint = next_checkpoint
+                self.pending.clear()
+                self.oversized = False
+            start = end
+
+
+def _try_open(path: Path) -> BinaryIO | None:
+    try:
+        return open_log(path)
+    except FileNotFoundError:
+        return None
+
+
+def _resume(stream: BinaryIO, saved: Checkpoint) -> _Reader | None:
+    info = os.fstat(stream.fileno())
+    if file_identity(info) != saved.identity or info.st_size < saved.offset:
+        return None
+    head, tail = _anchors(stream, saved.offset)
+    if len(head) != min(saved.offset, _ANCHOR_BYTES) or len(tail) != len(head):
+        return None
+    if _digest(head, tail) != saved.anchor:
+        return None
+    if bool(tail and not tail.endswith(b"\n")) != saved.skip_fragment:
+        return None
+    return _Reader(stream, saved, head, tail)
+
+
+def _rotated_reader(path: Path, saved: Checkpoint) -> _Reader | None:
+    try:
+        siblings = os.scandir(path.parent)
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        print("[MONITOR] Cannot search this directory for the previous log generation.")
+        return None
+
+    prefix = os.path.normcase(path.name + ".")
+    with siblings:
+        for entry in siblings:
+            if not os.path.normcase(entry.name).startswith(prefix):
+                continue
+            sibling = Path(entry.path)
+            try:
+                info = sibling.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+                continue
+            if file_identity(info) != saved.identity:
+                continue
+            with ExitStack() as candidate:
+                stream = _try_open(sibling)
+                if stream is None:
+                    continue
+                candidate.enter_context(stream)
+                reader = _resume(stream, saved)
+                if reader is not None:
+                    print(
+                        "[MONITOR] Recovering the previous generation "
+                        f"at byte {saved.offset}."
+                    )
+                    candidate.pop_all()  # The tailer now owns this descriptor.
+                    return reader
+    return None
+
+
+def _new_reader(
+    stream: BinaryIO,
+    source: str,
+    previous: Checkpoint | None,
+    advance: Callable[[Progress], None],
+    *,
+    start_at_end: bool = False,
+) -> _Reader:
+    info = os.fstat(stream.fileno())
+    offset = info.st_size if start_at_end else 0
+    head, tail = _anchors(stream, offset)
+    if len(tail) != min(offset, _ANCHOR_BYTES) or len(head) != len(tail):
+        # A concurrent truncation invalidated EOF before it could be saved.
+        offset, head, tail = 0, b"", b""
+    checkpoint = Checkpoint(
+        source, file_identity(info), uuid4().hex, offset, _digest(head, tail),
+        skip_fragment=bool(tail and not tail.endswith(b"\n")),
+    )
+    advance(Progress(previous, checkpoint))
+    return _Reader(stream, checkpoint, head, tail)
+
+
+def _initial_reader(
+    path: Path, source: str, saved: Checkpoint | None, advance: Callable[[Progress], None]
+) -> _Reader:
+    same_source = saved if saved is not None and saved.source == source else None
+    waiting = False
+    while True:
+        with ExitStack() as candidate:
+            stream = _try_open(path)
+            if stream is not None:
+                candidate.enter_context(stream)
+                if same_source is not None:
+                    reader = _resume(stream, same_source)
+                    if reader is not None:
+                        print(f"[MONITOR] Resumed {path} at byte {same_source.offset}.")
+                        candidate.pop_all()
+                        return reader
+
+            if same_source is not None and (stream is not None or not waiting):
+                rotated = _rotated_reader(path, same_source)
+                if rotated is not None:
+                    return rotated
+
+            if stream is not None:
+                if same_source is not None:
+                    print("[MONITOR] Previous checkpoint is stale or its file is unavailable.")
+                reader = _new_reader(
+                    stream, source, saved, advance, start_at_end=same_source is None
+                )
+                print(f"[MONITOR] Monitoring {path} from byte {reader.position}.")
+                candidate.pop_all()
+                return reader
+
+        if not waiting:
+            print(f"[MONITOR] Waiting for log file: {path}")
+            waiting = True
+        time.sleep(1)
+
+
+def _path_identity(path: Path) -> str | None:
+    try:
+        return file_identity(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def tail_file(
+    filename: str, saved: Checkpoint | None, advance: Callable[[Progress], None]
+) -> Generator[LogRecord, None, None]:
+    """Follow one regular file. Callers commit each yielded progression before resuming."""
+    path = Path(os.path.abspath(filename))
+    source = os.path.normcase(str(path))
+    reader = _initial_reader(path, source, saved, advance)
+    waiting = False
+    try:
+        while True:
+            if not reader.continuous():
+                print("[MONITOR] Log truncation or rewrite detected. Restarting from byte zero.")
+                if reader.incomplete:
+                    print("[MONITOR] Discarded an incomplete record after truncation or rewrite.")
+                reader = _new_reader(reader.stream, source, reader.checkpoint, advance)
+
+            chunk = reader.read_chunk()
+            if chunk:
+                if not reader.incomplete or reader.continuous():
+                    yield from reader.records(chunk)
+                continue
+
+            identity = _path_identity(path)
+            if identity is None:
+                if not waiting:
+                    print(f"[MONITOR] Waiting for {path}; keeping the previous file open.")
+                    waiting = True
+                time.sleep(1)
+                continue
+
+            if identity != reader.checkpoint.identity:
+                with ExitStack() as candidate:
+                    stream = _try_open(path)
+                    if stream is not None:
+                        candidate.enter_context(stream)
+                        if file_identity(os.fstat(stream.fileno())) != reader.checkpoint.identity:
+                            # The old writer may have completed a last append during reopen.
+                            if not reader.continuous():
+                                continue
+                            chunk = reader.read_chunk()
+                            if chunk:
+                                if not reader.incomplete or reader.continuous():
+                                    yield from reader.records(chunk)
+                                continue
+                            if reader.incomplete:
+                                print("[MONITOR] Discarded an incomplete record at rotation.")
+                            next_reader = _new_reader(stream, source, reader.checkpoint, advance)
+                            reader.stream.close()
+                            reader = next_reader
+                            candidate.pop_all()
+                            print(f"[MONITOR] Following replacement log from byte zero: {path}")
+                            waiting = False
+                            continue
+            elif waiting:
+                print(f"[MONITOR] Configured log path reappeared: {path}")
+                waiting = False
+
+            time.sleep(0.1)
+    finally:
+        reader.stream.close()

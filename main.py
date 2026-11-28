@@ -1,3 +1,6 @@
+from contextlib import closing
+from functools import partial
+
 from dotenv import load_dotenv
 
 from src.blocker import simulate_block
@@ -30,30 +33,40 @@ def main() -> int:
 
     try:
         db = SecurityDB()
-        for line in tail_file(log_path):
-            event = engine.detect(line)
-            if event is None:
-                continue
+        with closing(tail_file(log_path, db.load_checkpoint(), db.advance_checkpoint)) as records:
+            for record in records:
+                event = engine.detect(record.text)
+                if event is None:
+                    db.advance_checkpoint(record.progress)
+                    continue
 
-            decision = correlate(event, threshold, db.record_and_count)
-            ip = event.ip
-            print(
-                f"[DETECTOR] Suspicious events for {ip}: "
-                f"{decision.count}/{decision.threshold} ({event.family})"
-            )
+                record_event = partial(db.record_and_count, progress=record.progress)
+                decision = correlate(event, threshold, record_event)
+                ip = event.ip
+                print(
+                    f"[DETECTOR] Suspicious events for {ip}: "
+                    f"{decision.count}/{decision.threshold} ({event.family})"
+                )
 
-            if not decision.reached:
-                continue
+                if not decision.reached:
+                    continue
 
-            print(f"[ALERT] Suspicious activity threshold reached for {ip}. Rule family: {event.family}.")
-            if response_mode == "monitor":
-                print("[RESPONSE] Monitoring only. Firewall action skipped.")
-            elif simulate_block(ip) == "simulated":
-                print(f"[RESPONSE] Simulated block for {ip}. No firewall rule was applied.")
-            else:
-                print(f"[RESPONSE] Simulation unsuccessful for {ip}. Invalid IP address.")
+                print(
+                    f"[ALERT] Suspicious activity threshold reached for {ip}. "
+                    f"Rule family: {event.family}."
+                )
+                if response_mode == "monitor":
+                    print("[RESPONSE] Monitoring only. Firewall action skipped.")
+                elif simulate_block(ip) == "simulated":
+                    print(f"[RESPONSE] Simulated block for {ip}. No firewall rule was applied.")
+                else:
+                    print(f"[RESPONSE] Simulation unsuccessful for {ip}. Invalid IP address.")
     except KeyboardInterrupt:
         print("\nMonitoring stopped by user.")
+    except PermissionError as error:
+        print(f"\n[ERROR] Monitoring stopped: {error}")
+        print("Check that the monitoring account can read the log and write its local state.")
+        return 1
     except Exception as error:
         print(f"\n[ERROR] Monitoring stopped: {error}")
         return 1
