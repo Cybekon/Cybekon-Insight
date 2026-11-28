@@ -169,18 +169,72 @@ available for review and excluded from the new threshold because their
 correlation metadata is missing. New observations enter the threshold as
 they are recorded.
 
+Startup transactionally upgrades supported unversioned SQLite schemas to
+schema version 1 and adds an index for retention. It preserves stored
+observations, their IDs, and the existing checkpoint. An unsupported newer
+version or unrecognized schema stops startup with a diagnostic. Building
+the index on a large existing database can take time and available disk
+space.
+
 SQLite also creates one versioned checkpoint row for the active log path.
 It stores file identity, generation, byte offset, the digest and a flag for
 an incomplete first-run line. Use one monitor process per database. A
 different configured path starts a fresh checkpoint in the same slot. A
 malformed checkpoint or unsupported checkpoint version stops monitoring
-with an error. There are no new configuration settings.
+with an error.
 
 For a suspicious record, SQLite computes correlation and commits the
 observation and checkpoint in one transaction. Benign records advance
 the checkpoint without creating an observation. A failed transaction
 leaves that record eligible for retry. Console reporting follows the commit,
 so an interruption can leave a stored observation without its console message.
+
+## Observation retention
+
+`EVENT_RETENTION_DAYS` accepts whole numbers from 1 to 365 and defaults to
+7. A week keeps recent evidence available for local review while limiting
+how long raw records remain in active storage. The cutoff uses the local
+UTC ingestion clock and 24-hour days. Supported legacy UTC timestamps
+are included. Observations strictly older than the cutoff are deleted.
+Rows at the cutoff, recent correlation data, and timestamps that cannot
+be interpreted safely are preserved. Checkpoints and schema metadata are
+outside the deletion query.
+
+The monitor cleans up to 500 expired observations per transaction. It
+checks at startup and then about once a minute, including when the log is
+idle. If a batch fills, it tries another batch after one second. Expiration
+is age-based. Sustained ingestion or a backlog can still grow the database.
+SQLite can reuse freed pages. The database file can keep its existing size,
+and expiration is outside the scope of secure erasure and backup cleanup.
+The monitor runs without automatic `VACUUM` or journal-mode changes.
+
+## Local storage failures and permissions
+
+Use one monitoring process per state database. Inspection from another
+SQLite connection can contend for locks, especially if it holds a read
+transaction open. The monitor uses short-lived connections and retries
+only SQLite lock failures with known transaction outcomes. It allows
+three attempts, with a 200 ms SQLite busy timeout per connection and
+waits of 50 ms and 100 ms between attempts. Each retry uses a fresh
+connection after the failed transaction is rolled back.
+
+An exhausted lock budget, read-only state, disk or I/O failure, invalid
+schema, or corrupt database stops monitoring with exit code 1. Storage
+failures are separate from zero correlation results. An existing empty
+database or orphaned sidecar also requires inspection. The monitor preserves
+the state for recovery. On restart it uses the persisted
+checkpoint, including after an uncertain commit. Stop the monitor before
+copying state for inspection or backup, and keep any SQLite sidecar files
+with the database. Existing journal settings remain in effect.
+
+The database path is `db/security_events.db` under the working directory.
+On POSIX, the monitor requests mode `0700` for a new state directory and
+`0600` for a new database file. It reports existing group or other access
+and leaves existing permissions in place. Windows state inherits access
+through the directory ACL. Use a trusted local directory whose permissions
+also protect the database's journal and other sidecars. The monitor rejects
+linked state files and non-regular database files. Observations retain
+original matching text, which can contain sensitive records.
 
 ## Response modes
 
@@ -208,8 +262,6 @@ contain the old token as sensitive.
   one of the documented layouts.
 - The monitor follows one configured path. Multiple files and compressed
   log recovery are outside the supported workflows.
-- The local database retains original matching records and currently has no
-  automatic retention policy.
 
 ## Run tests
 

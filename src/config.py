@@ -1,10 +1,14 @@
 import os
+import re
+
+from src.retention import DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS
 
 
 def load_config():
     log_path = os.getenv("LOG_FILE_PATH", "").strip()
     threshold_raw = os.getenv("THRESHOLD", "5").strip()
     response_mode = os.getenv("RESPONSE_MODE", "monitor").strip()
+    retention_raw = os.getenv("EVENT_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS)).strip()
 
     if not log_path:
         raise ValueError(
@@ -24,8 +28,12 @@ def load_config():
     if response_mode not in ("monitor", "simulate"):
         raise ValueError("RESPONSE_MODE must be monitor or simulate.")
 
+    if not re.fullmatch(r"[0-9]{1,3}", retention_raw) or not 1 <= int(retention_raw) <= MAX_RETENTION_DAYS:
+        raise ValueError(f"EVENT_RETENTION_DAYS must be a whole number from 1 to {MAX_RETENTION_DAYS}.")
+
     return {
         "log_path": log_path,
         "threshold": threshold,
         "response_mode": response_mode,
+        "retention_days": int(retention_raw),
     }

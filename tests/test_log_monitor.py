@@ -449,6 +449,8 @@ def test_upgrade_from_cyb_0005_preserves_existing_correlation(log_store):
     assert db.record_and_count(event, NOW, NOW - timedelta(minutes=5)) == 1
     with closing(sqlite3.connect(db.db_path)) as connection, connection:
         connection.execute("DROP TABLE log_checkpoint")
+        connection.execute("DROP INDEX alerts_retention_idx")
+        connection.execute("PRAGMA user_version = 0")
 
     reopened = SecurityDB(db.db_folder)
     assert reopened.load_checkpoint() is None

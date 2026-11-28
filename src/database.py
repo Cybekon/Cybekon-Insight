@@ -1,14 +1,33 @@
 import os
 import sqlite3
-from contextlib import closing
 from dataclasses import astuple
 from datetime import datetime, timezone
 
 from src.checkpoints import Checkpoint, CheckpointError, Progress
 from src.events import DetectionEvent
+from src.retention import RETENTION_BATCH_SIZE
+from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite
 
 
+SCHEMA_VERSION = 1
 _CORRELATION_COLUMNS = ("rule_family", "log_source", "event_time")
+_ALERT_COLUMNS = {
+    "id": ("INTEGER", 1),
+    "timestamp": ("TEXT", 0),
+    "rule_name": ("TEXT", 0),
+    "ip_address": ("TEXT", 0),
+    "message": ("TEXT", 0),
+}
+_CHECKPOINT_COLUMNS = {
+    "slot": ("INTEGER", 1),
+    "source": ("TEXT", 0),
+    "identity": ("TEXT", 0),
+    "generation": ("TEXT", 0),
+    "byte_offset": ("INTEGER", 0),
+    "anchor": ("TEXT", 0),
+    "skip_fragment": ("INTEGER", 0),
+    "version": ("INTEGER", 0),
+}
 _COUNT_CORRELATED = """
     SELECT COUNT(*)
     FROM alerts
@@ -19,6 +38,28 @@ _READ_CHECKPOINT = """
     SELECT source, identity, generation, byte_offset, anchor, skip_fragment, version
     FROM log_checkpoint WHERE slot = 1
 """
+# Normalize historical UTC encodings without losing microsecond precision.
+_RETENTION_KEY = """
+    CASE WHEN typeof(timestamp) = 'text'
+          AND substr(timestamp, 1, 19) GLOB
+              '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+          AND substr(timestamp, 1, 4) <> '0000'
+        THEN CASE WHEN datetime(substr(timestamp, 1, 19), '+0 seconds') = substr(timestamp, 1, 19)
+            THEN CASE
+                WHEN length(timestamp) = 19 OR substr(timestamp, 20) = '+00:00'
+                    THEN substr(timestamp, 1, 19) || '.000000+00:00'
+                WHEN substr(timestamp, 20) GLOB '.[0-9][0-9][0-9][0-9][0-9][0-9]+00:00'
+                    THEN timestamp
+            END
+        END
+    END
+"""
+_SELECT_EXPIRED = f"""
+    SELECT id FROM alerts
+    WHERE ({_RETENTION_KEY}) < ?
+    ORDER BY ({_RETENTION_KEY}), id
+    LIMIT ?
+"""
 
 
 def _utc_text(instant: datetime) -> str:
@@ -27,53 +68,98 @@ def _utc_text(instant: datetime) -> str:
     return instant.astimezone(timezone.utc).isoformat(sep=" ", timespec="microseconds")
 
 
+def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str, int]]:
+    return {row[1]: (row[2].upper(), row[5]) for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
+def _upgrade_schema(connection: sqlite3.Connection) -> None:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (0, SCHEMA_VERSION):
+        raise StorageSchemaError(f"Unsupported SQLite schema version {version}.")
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
+            "AND name NOT GLOB 'sqlite_*'"
+        )
+    }
+    alerts = _columns(connection, "alerts")
+    base_alerts = _ALERT_COLUMNS
+    if alerts.get("timestamp") == ("DATETIME", 0):
+        base_alerts = base_alerts | {"timestamp": ("DATETIME", 0)}
+    full_alerts = base_alerts | dict.fromkeys(_CORRELATION_COLUMNS, ("TEXT", 0))
+    checkpoint = _columns(connection, "log_checkpoint")
+    if (
+        ("alerts" not in tables and tables)
+        or ("alerts" in tables and (
+            not base_alerts.items() <= alerts.items()
+            or not alerts.items() <= full_alerts.items()
+        ))
+        or ("log_checkpoint" in tables and checkpoint != _CHECKPOINT_COLUMNS)
+        or connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'alerts'"
+        ).fetchone()
+    ):
+        raise StorageSchemaError("SQLite state has an unrecognized monitor schema.")
+
+    if version == SCHEMA_VERSION:
+        indexes = {row[1] for row in connection.execute("PRAGMA index_list(alerts)")}
+        if (
+            alerts != full_alerts or checkpoint != _CHECKPOINT_COLUMNS
+            or not {"alerts_correlation_idx", "alerts_retention_idx"} <= indexes
+        ):
+            raise StorageSchemaError("SQLite state is missing required schema objects.")
+        return
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT,
+            rule_name TEXT,
+            ip_address TEXT,
+            message TEXT
+        )
+    """)
+    for name in _CORRELATION_COLUMNS:
+        if name not in alerts:
+            connection.execute(f"ALTER TABLE alerts ADD COLUMN {name} TEXT")
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS alerts_correlation_idx
+        ON alerts (ip_address, rule_family, timestamp)
+        WHERE rule_family IS NOT NULL
+    """)
+    connection.execute(f"""
+        CREATE INDEX IF NOT EXISTS alerts_retention_idx
+        ON alerts (({_RETENTION_KEY}))
+        WHERE ({_RETENTION_KEY}) IS NOT NULL
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS log_checkpoint (
+            slot INTEGER PRIMARY KEY CHECK (slot = 1),
+            source TEXT NOT NULL,
+            identity TEXT NOT NULL,
+            generation TEXT NOT NULL,
+            byte_offset INTEGER NOT NULL,
+            anchor TEXT NOT NULL,
+            skip_fragment INTEGER NOT NULL,
+            version INTEGER NOT NULL
+        )
+    """)
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
 class SecurityDB:
     def __init__(
         self, db_folder: str | os.PathLike[str] = "db", db_name: str = "security_events.db"
     ):
         self.db_folder = db_folder
-        if not os.path.exists(db_folder):
-            os.makedirs(db_folder, exist_ok=True)
-            print(f"📁 Created directory: {db_folder}")
-
-        self.db_path = os.path.join(db_folder, db_name)
+        path = prepare_state(db_folder, db_name)
+        self.db_path = str(path)
+        self._uri = path.as_uri() + "?mode=rw"
         self.setup_db()
 
     def setup_db(self) -> None:
-        """Add correlation fields without rewriting historical observations."""
-        with closing(sqlite3.connect(self.db_path)) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS alerts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT,
-                    rule_name TEXT,
-                    ip_address TEXT,
-                    message TEXT
-                )
-            """)
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(alerts)")}
-            for name in _CORRELATION_COLUMNS:
-                if name not in columns:
-                    connection.execute(f"ALTER TABLE alerts ADD COLUMN {name} TEXT")
-
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS alerts_correlation_idx
-                ON alerts (ip_address, rule_family, timestamp)
-                WHERE rule_family IS NOT NULL
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS log_checkpoint (
-                    slot INTEGER PRIMARY KEY CHECK (slot = 1),
-                    source TEXT NOT NULL,
-                    identity TEXT NOT NULL,
-                    generation TEXT NOT NULL,
-                    byte_offset INTEGER NOT NULL,
-                    anchor TEXT NOT NULL,
-                    skip_fragment INTEGER NOT NULL,
-                    version INTEGER NOT NULL
-                )
-            """)
+        """Upgrade supported state without rewriting its observations or checkpoint."""
+        run_sqlite(self._uri, "schema initialization", _upgrade_schema, write=True)
 
     @staticmethod
     def _read_checkpoint(connection: sqlite3.Connection) -> Checkpoint | None:
@@ -81,8 +167,7 @@ class SecurityDB:
         return Checkpoint(*row) if row is not None else None
 
     def load_checkpoint(self) -> Checkpoint | None:
-        with closing(sqlite3.connect(self.db_path)) as connection:
-            return self._read_checkpoint(connection)
+        return run_sqlite(self._uri, "checkpoint read", self._read_checkpoint)
 
     def _advance(self, connection: sqlite3.Connection, progress: Progress) -> None:
         if self._read_checkpoint(connection) != progress.previous:
@@ -102,9 +187,22 @@ class SecurityDB:
         )
 
     def advance_checkpoint(self, progress: Progress) -> None:
-        with closing(sqlite3.connect(self.db_path)) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            self._advance(connection, progress)
+        run_sqlite(
+            self._uri, "checkpoint update", lambda connection: self._advance(connection, progress),
+            write=True,
+        )
+
+    def purge_expired(self, cutoff: datetime) -> int:
+        """Delete one bounded batch strictly older than an approved UTC cutoff."""
+        upper = _utc_text(cutoff)
+
+        def purge(connection: sqlite3.Connection) -> int:
+            return connection.execute(
+                f"DELETE FROM alerts WHERE id IN ({_SELECT_EXPIRED})",
+                (upper, RETENTION_BATCH_SIZE),
+            ).rowcount
+
+        return run_sqlite(self._uri, "retention cleanup", purge, write=True)
 
     def record_and_count(
         self,
@@ -120,7 +218,7 @@ class SecurityDB:
         occurred = _utc_text(event.occurred_at) if event.occurred_at is not None else None
         family = event.family
 
-        with closing(sqlite3.connect(self.db_path)) as connection, connection:
+        def record(connection: sqlite3.Connection) -> int:
             connection.execute(
                 """
                 INSERT INTO alerts (
@@ -135,3 +233,5 @@ class SecurityDB:
             if progress is not None:
                 self._advance(connection, progress)
             return count
+
+        return run_sqlite(self._uri, "observation and checkpoint commit", record, write=True)

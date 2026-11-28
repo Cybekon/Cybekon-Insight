@@ -189,7 +189,11 @@ def _new_reader(
 
 
 def _initial_reader(
-    path: Path, source: str, saved: Checkpoint | None, advance: Callable[[Progress], None]
+    path: Path,
+    source: str,
+    saved: Checkpoint | None,
+    advance: Callable[[Progress], None],
+    pause: Callable[[float], None],
 ) -> _Reader:
     same_source = saved if saved is not None and saved.source == source else None
     waiting = False
@@ -223,7 +227,7 @@ def _initial_reader(
         if not waiting:
             print(f"[MONITOR] Waiting for log file: {path}")
             waiting = True
-        time.sleep(1)
+        pause(1)
 
 
 def _path_identity(path: Path) -> str | None:
@@ -234,12 +238,22 @@ def _path_identity(path: Path) -> str | None:
 
 
 def tail_file(
-    filename: str, saved: Checkpoint | None, advance: Callable[[Progress], None]
+    filename: str,
+    saved: Checkpoint | None,
+    advance: Callable[[Progress], None],
+    *,
+    on_idle: Callable[[], None] | None = None,
 ) -> Generator[LogRecord, None, None]:
     """Follow one regular file. Callers commit each yielded progression before resuming."""
     path = Path(os.path.abspath(filename))
     source = os.path.normcase(str(path))
-    reader = _initial_reader(path, source, saved, advance)
+
+    def pause(seconds: float) -> None:
+        if on_idle is not None:
+            on_idle()
+        time.sleep(seconds)
+
+    reader = _initial_reader(path, source, saved, advance, pause)
     waiting = False
     try:
         while True:
@@ -260,7 +274,7 @@ def tail_file(
                 if not waiting:
                     print(f"[MONITOR] Waiting for {path}; keeping the previous file open.")
                     waiting = True
-                time.sleep(1)
+                pause(1)
                 continue
 
             if identity != reader.checkpoint.identity:
@@ -290,6 +304,6 @@ def tail_file(
                 print(f"[MONITOR] Configured log path reappeared: {path}")
                 waiting = False
 
-            time.sleep(0.1)
+            pause(0.1)
     finally:
         reader.stream.close()

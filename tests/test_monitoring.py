@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import dotenv
 import pytest
 
-from src import blocker, correlation, monitor
+from src import blocker, correlation, monitor, retention
 from src.database import SecurityDB
 
 
@@ -30,6 +30,7 @@ def isolated_monitor(tmp_path, monkeypatch):
     monkeypatch.setenv("LOG_FILE_PATH", str(log_path))
     monkeypatch.setenv("THRESHOLD", "2")
     monkeypatch.delenv("RESPONSE_MODE", raising=False)
+    monkeypatch.delenv("EVENT_RETENTION_DAYS", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN", "synthetic-telegram-marker")
     monkeypatch.setenv("CHAT_ID", "synthetic-chat-marker")
     monkeypatch.setattr(
@@ -250,9 +251,46 @@ def test_state_initialization_failure_exits_before_opening_log(
 
     assert run_entry_point() == 1
     output = capsys.readouterr().out
-    assert "synthetic state setup failure" in output
+    assert "[STORAGE ERROR] Monitoring stopped: SQLite operation failed." in output
+    assert "synthetic state setup failure" not in output
     assert "[MONITOR] Monitoring" not in output
     opening.assert_not_called()
+
+
+def test_invalid_retention_stops_before_database_or_log_open(
+    isolated_monitor, monkeypatch, capsys
+):
+    monkeypatch.setenv("EVENT_RETENTION_DAYS", "0")
+    opening = Mock(side_effect=AssertionError("Invalid retention reached log opening"))
+    monkeypatch.setattr(monitor, "open_log", opening)
+
+    assert run_entry_point() == 2
+    assert "EVENT_RETENTION_DAYS must be a whole number" in capsys.readouterr().out
+    assert not DATABASE.exists()
+    opening.assert_not_called()
+
+
+def test_retention_runs_at_startup_and_idle_without_log_activity(
+    isolated_monitor, monkeypatch
+):
+    tick = 0.0
+    polls = 0
+    purge = Mock(return_value=0)
+    monkeypatch.setattr(retention, "monotonic", lambda: tick)
+    monkeypatch.setattr(SecurityDB, "purge_expired", purge)
+
+    def sleep(_seconds):
+        nonlocal tick, polls
+        if polls == 1:
+            raise KeyboardInterrupt
+        polls += 1
+        tick = 60.0
+
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=sleep))
+
+    assert run_entry_point() == 0
+    assert purge.call_count == 2
+    assert recorded_events() == []
 
 
 def test_unexpected_loop_failure_exits_and_closes_log_handle(
