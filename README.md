@@ -551,14 +551,19 @@ raw logs. Validate permission, restart, and shutdown behavior on a trusted
 local filesystem. Future readiness should follow configuration validation,
 state checks, ownership acquisition, and abandoned-claim recovery.
 
-The application has been tested with mocked HTTPS, synthetic state, and
-unprivileged local workers on Windows and Ubuntu WSL2. A delivery service,
-its operating identity, credential mount, and network restrictions still
-require separately authorized Linux reference-host verification before
-activation. The generic queue, outcome, and worker interfaces can support
-other adapters. This version has one provider throttle per state database.
-Any future provider requires its own transport, credential, and operational
-validation before use.
+Integration tests on Windows and Ubuntu WSL2 exercise log ingestion,
+supervised workers, mocked HTTPS, and persisted outcomes. Transient WSL2
+user units also rehearsed monitor restart, synthetic systemd credential
+mounts and rotation, and abandoned-owner recovery with IPv4 and IPv6 socket
+creation denied. The delivery unit used a test-only driver. A supported
+delivery executable and the exact Linux reference-host service, identity,
+permissions, credential mount, and network restrictions still require
+separately authorized verification before activation.
+
+The generic queue, outcome, and worker interfaces can support other
+adapters. This version has one provider throttle per state database.
+Any future provider requires its own transport, credential, and
+operational validation before use.
 
 ## Current limitations
 
