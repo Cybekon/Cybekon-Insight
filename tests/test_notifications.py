@@ -160,7 +160,9 @@ def test_stop_prevents_new_attempts_and_interruption_is_recovered_as_uncertain(t
     assert restarted.notifications.recover_interrupted(NOW + WINDOW) == 1
     assert restarted.notifications.recover_interrupted(NOW + WINDOW) == 0
     assert outcomes(restarted)[0] == ("uncertain", 1, "interrupted_attempt", None)
-    assert restarted.notifications.claim(NOW + WINDOW).payload.notification_id == 2
+    assert restarted.notifications.claim(NOW + WINDOW) is None
+    assert restarted.notifications.health(NOW + WINDOW).provider_hold
+    assert outcomes(restarted)[1] == ("pending", 0, None, utc_text(NOW + WINDOW))
     transport.assert_called_once()
 
 
@@ -261,16 +263,16 @@ def test_delivery_lifecycle_stops_on_outcome_storage_error_and_recovers_on_resta
     assert outcomes(reopened)[0] == ("attempted", 1, None, None)
     stop.clear()
 
-    def accept_and_stop(_payload):
+    def stop_after_first_poll(_seconds):
         stop.set()
-        return TransportResult.ACCEPTED
 
-    resumed = Mock(side_effect=accept_and_stop)
+    monkeypatch.setattr(stop, "wait", stop_after_first_poll)
+    resumed = Mock()
     run_delivery(reopened.notifications, resumed, stop, clock=clock)
-    resumed.assert_called_once()
-    assert resumed.call_args.args[0].notification_id == 2
+    resumed.assert_not_called()
+    assert reopened.notifications.health(clock()).provider_hold
     assert outcomes(reopened) == [
-        ("uncertain", 1, "interrupted_attempt", None), ("provider_accepted", 1, None, None)
+        ("uncertain", 1, "interrupted_attempt", None), ("pending", 0, None, utc_text(NOW + WINDOW))
     ]
     assert query(reopened, "SELECT COUNT(*) FROM alerts") == [(2,)]
 
@@ -352,6 +354,7 @@ def test_upgrade_v1_preserves_evidence_and_checkpoint_transactionally(
     record(db, threshold=None, progress=Progress(None, checkpoint))
     with closing(sqlite3.connect(db.db_path)) as connection, connection:
         connection.execute("DROP TABLE notification_intents")
+        connection.execute("DROP TABLE notification_provider")
         connection.execute("PRAGMA user_version = 1")
     before = query(db, "SELECT * FROM alerts")
 
@@ -369,7 +372,7 @@ def test_upgrade_v1_preserves_evidence_and_checkpoint_transactionally(
         assert query(db, "SELECT name FROM sqlite_master WHERE name LIKE 'notification%'") == []
     else:
         reopened = SecurityDB(tmp_path)
-        assert query(reopened, "PRAGMA user_version") == [(2,)]
+        assert query(reopened, "PRAGMA user_version") == [(database.SCHEMA_VERSION,)]
         assert outcomes(reopened) == []
     assert query(db, "SELECT * FROM alerts") == before
     assert db.load_checkpoint() == checkpoint

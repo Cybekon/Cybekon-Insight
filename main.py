@@ -53,7 +53,8 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
 
         def maintain() -> None:
             maintenance.run_if_due()
-            db.notifications.maintain_if_due()
+            if db.notifications.maintain_if_due():
+                db.notifications.report_monitor_health(notification_mode)
 
         maintain()
         with closing(tail_file(

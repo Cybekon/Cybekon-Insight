@@ -9,6 +9,7 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPSConnection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -44,11 +45,13 @@ def isolated_monitor(tmp_path, monkeypatch):
 
     load_dotenv = Mock()
     spawn = Mock(side_effect=AssertionError("Subprocess execution is forbidden"))
+    start_worker = Mock(side_effect=AssertionError("Delivery worker startup is forbidden in the monitor"))
     request = Mock(side_effect=AssertionError("HTTP requests are forbidden"))
     https_request = Mock(side_effect=AssertionError("HTTPS requests are forbidden"))
     network = Mock(side_effect=AssertionError("DNS and socket connections are forbidden"))
     monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
     monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(BaseProcess, "start", start_worker)
     monkeypatch.setattr(HTTPConnection, "request", request)
     monkeypatch.setattr(HTTPSConnection, "request", https_request)
     monkeypatch.setattr(socket, "getaddrinfo", network)
@@ -61,6 +64,7 @@ def isolated_monitor(tmp_path, monkeypatch):
 
     load_dotenv.assert_called_once_with()
     spawn.assert_not_called()
+    start_worker.assert_not_called()
     request.assert_not_called()
     https_request.assert_not_called()
     network.assert_not_called()
@@ -152,7 +156,10 @@ def test_notification_modes_through_entry_point(
         ).fetchall()
     assert rows == [(2, "pending", 0)] * expected
     assert len(recorded_events()) == 3
-    assert f"Notification mode: {setting or 'disabled'}" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    mode = setting or "disabled"
+    assert f"Notification mode: {mode}" in output
+    assert f"Local health mode={mode} delivery=unavailable_in_monitor" in output
 
 
 @pytest.mark.parametrize("setting", ["", "telegram", "synthetic-private-value"])

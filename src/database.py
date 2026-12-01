@@ -4,13 +4,15 @@ from datetime import datetime
 
 from src.checkpoints import Checkpoint, CheckpointError, Progress
 from src.events import DetectionEvent
-from src.notification_store import NotificationStore, enqueue, prepare_notification_schema
+from src.notification_store import (
+    NotificationStore, enqueue, prepare_notification_schema, prepare_provider_schema,
+)
 from src.notifications import EnqueueOutcome, should_queue
 from src.retention import RETENTION_BATCH_SIZE
 from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _CORRELATION_COLUMNS = ("rule_family", "log_source", "event_time")
 _ALERT_COLUMNS = {
     "id": ("INTEGER", 1),
@@ -89,7 +91,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str,
 
 def _upgrade_schema(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1, SCHEMA_VERSION):
+    if version not in (0, 1, 2, SCHEMA_VERSION):
         raise StorageSchemaError(f"Unsupported SQLite schema version {version}.")
     tables = {
         row[0] for row in connection.execute(
@@ -126,7 +128,8 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
     else:
         _upgrade_legacy_observations(connection, alerts)
 
-    prepare_notification_schema(connection, create=version < SCHEMA_VERSION)
+    prepare_notification_schema(connection, create=version < 2)
+    prepare_provider_schema(connection, create=version < SCHEMA_VERSION)
     if version < SCHEMA_VERSION:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -237,7 +240,7 @@ class SecurityDB:
         occurred = utc_text(event.occurred_at) if event.occurred_at is not None else None
         family = event.family
 
-        def record(connection: sqlite3.Connection) -> tuple[int, EnqueueOutcome | None]:
+        def record(connection: sqlite3.Connection) -> tuple[int, EnqueueOutcome]:
             cursor = connection.execute(
                 """
                 INSERT INTO alerts (
@@ -249,7 +252,9 @@ class SecurityDB:
             count = connection.execute(
                 _COUNT_CORRELATED, (event.ip, family, lower, upper)
             ).fetchone()[0]
-            disposition = None
+            disposition = (
+                EnqueueOutcome.DISABLED if notification_threshold is None else EnqueueOutcome.THRESHOLD_INELIGIBLE
+            )
             if should_queue(count, notification_threshold):
                 connection.execute("SAVEPOINT enqueue_notification")
                 try:
@@ -269,6 +274,7 @@ class SecurityDB:
             return count, disposition
 
         count, disposition = run_sqlite(self._uri, "observation and checkpoint commit", record, write=True)
+        self.notifications.note_admission(disposition)
         if disposition == EnqueueOutcome.QUEUED:
             self._notification_degraded = None
         elif disposition in (EnqueueOutcome.CAPACITY, EnqueueOutcome.STORAGE_FAILURE):

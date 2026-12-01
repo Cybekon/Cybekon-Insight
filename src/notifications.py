@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 class EnqueueOutcome(Enum):
     QUEUED = "queued"
+    DISABLED = "disabled"
+    THRESHOLD_INELIGIBLE = "threshold_ineligible"
     COOLDOWN = "cooldown"
     CAPACITY = "capacity"
     STORAGE_FAILURE = "storage_failure"
@@ -45,10 +47,14 @@ class TransportResult(Enum):
     INVALID_PAYLOAD = "invalid_notification_payload"
     INVALID_RESPONSE = "invalid_provider_response"
     RETRY_AFTER_EXCEEDS_LIMIT = "retry_after_exceeds_limit"
+    WORKER_UNAVAILABLE = "delivery_worker_unavailable"
+    WORKER_INTERRUPTED = "delivery_worker_interrupted"
+    DEADLINE_EXCEEDED = "delivery_deadline_exceeded"
     UNCERTAIN = "transport_outcome_unknown"
 
 
 MAX_PROVIDER_RETRY_SECONDS = 900
+MAX_PROVIDER_PAUSE_SECONDS = 30 * 24 * 60 * 60
 _DELIVERY_POLL_SECONDS = 1
 
 
@@ -61,11 +67,16 @@ class TransportOutcome:
         if not isinstance(self.result, TransportResult):
             raise ValueError("Invalid transport result.")
         delay = self.retry_after_seconds
-        if delay is not None and (
-            self.result != TransportResult.RATE_LIMITED
-            or type(delay) is not int
-            or not 1 <= delay <= MAX_PROVIDER_RETRY_SECONDS
-        ):
+        if delay is None:
+            return
+        if type(delay) is not int:
+            raise ValueError("Invalid transport retry interval.")
+        valid_retry = self.result == TransportResult.RATE_LIMITED and 1 <= delay <= MAX_PROVIDER_RETRY_SECONDS
+        valid_pause = (
+            self.result == TransportResult.RETRY_AFTER_EXCEEDS_LIMIT
+            and MAX_PROVIDER_RETRY_SECONDS < delay <= MAX_PROVIDER_PAUSE_SECONDS
+        )
+        if not (valid_retry or valid_pause):
             raise ValueError("Invalid transport retry interval.")
 
 
@@ -79,6 +90,13 @@ class NotificationPayload:
 
 
 Transport = Callable[[NotificationPayload], TransportResult | TransportOutcome]
+
+
+def transport_outcome(result: object) -> TransportOutcome:
+    if isinstance(result, TransportOutcome):
+        return result
+    category = result if isinstance(result, TransportResult) else TransportResult.UNCERTAIN
+    return TransportOutcome(category)
 
 
 def dispatch_once(
@@ -100,10 +118,8 @@ def dispatch_once(
         result = transport(attempt.payload)
     except Exception:
         result = TransportResult.UNCERTAIN
-    if not isinstance(result, TransportOutcome):
-        category = result if isinstance(result, TransportResult) else TransportResult.UNCERTAIN
-        result = TransportOutcome(category)
-    return store.finish(attempt, result.result, clock(), retry_after_seconds=result.retry_after_seconds)
+    outcome = transport_outcome(result)
+    return store.finish(attempt, outcome.result, clock(), retry_after_seconds=outcome.retry_after_seconds)
 
 
 def run_delivery(

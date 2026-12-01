@@ -269,10 +269,11 @@ def test_valid_chunked_acknowledgement(transport, monkeypatch):
         ("1.5", "90", TransportOutcome(TransportResult.RATE_LIMITED)),
         ("Thu, 01 Jan 2026 00:01:00 GMT", None, TransportOutcome(TransportResult.RATE_LIMITED, 60)),
         ("Wed, 31 Dec 2025 23:59:00 GMT", None, TransportOutcome(TransportResult.RATE_LIMITED)),
-        ("Thu, 01 Jan 2026 00:20:00 GMT", None, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT)),
+        ("Thu, 01 Jan 2026 00:20:00 GMT", None, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT, 1200)),
         ("900", None, TransportOutcome(TransportResult.RATE_LIMITED, 900)),
-        ("901", 2, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT)),
-        ("2", 901, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT)),
+        ("901", 2, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT, 901)),
+        ("00000901", None, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT, 901)),
+        ("2", 901, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT, 901)),
         ("9" * 100, None, TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT)),
     ],
 )
@@ -288,6 +289,12 @@ def test_known_rate_limit_remains_retryable_if_body_read_times_out(transport, mo
     _, _, response = fake_https(monkeypatch, 429, headers={"Retry-After": "45"})
     response.read = Mock(side_effect=TimeoutError(RESPONSE_MARKER))
     assert transport(PAYLOAD) == TransportOutcome(TransportResult.RATE_LIMITED, 45)
+
+
+def test_oversized_valid_json_retry_interval_requires_hold(transport, monkeypatch):
+    body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":' + b"9" * 5000 + b"}}"
+    fake_https(monkeypatch, 429, body)
+    assert transport(PAYLOAD) == TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT)
 
 
 def test_invalid_payload_cannot_reach_network(transport, monkeypatch):

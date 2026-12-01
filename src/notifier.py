@@ -11,6 +11,7 @@ from math import ceil
 from src.correlation import utc_now
 from src.events import RULE_FAMILIES
 from src.notifications import (
+    MAX_PROVIDER_PAUSE_SECONDS,
     MAX_PROVIDER_RETRY_SECONDS,
     NotificationPayload,
     TransportOutcome,
@@ -27,6 +28,7 @@ _MAX_SQLITE_INT = (1 << 63) - 1
 _RULE_FAMILIES = frozenset(RULE_FAMILIES.values())
 _TOKEN = re.compile(r"[1-9][0-9]{0,19}:[A-Za-z0-9_-]{20,128}")
 _CHAT_ID = re.compile(r"-?[1-9][0-9]{0,15}")
+_OVERSIZED_POSITIVE_INTEGER = object()
 
 
 def _client_context() -> ssl.SSLContext:
@@ -48,6 +50,12 @@ def _reject_json_constant(_: str) -> None:
     raise ValueError("Invalid JSON constant.")
 
 
+def _bounded_json_integer(token: str) -> object:
+    if len(token.lstrip("-")) <= 19:
+        return int(token)
+    return None if token.startswith("-") else _OVERSIZED_POSITIVE_INTEGER
+
+
 def _read_response(response: HTTPResponse) -> dict[str, object] | None:
     media_type = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
     encoding = response.getheader("Content-Encoding", "").strip().lower()
@@ -67,18 +75,21 @@ def _read_response(response: HTTPResponse) -> dict[str, object] | None:
     if len(raw) > _MAX_RESPONSE_BYTES or (length is not None and len(raw) != length):
         return None
     try:
-        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object, parse_constant=_reject_json_constant)
+        body = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_strict_object,
+            parse_constant=_reject_json_constant, parse_int=_bounded_json_integer,
+        )
     except (ValueError, RecursionError):
         return None
     return body if isinstance(body, dict) else None
 
 
 def _header_delay(header: str, clock: Callable[[], datetime]) -> int:
-    if re.fullmatch(r"[1-9][0-9]*", header):
-        return (
-            int(header) if len(header) <= len(str(MAX_PROVIDER_RETRY_SECONDS))
-            else MAX_PROVIDER_RETRY_SECONDS + 1
-        )
+    if re.fullmatch(r"[0-9]+", header):
+        digits = header.lstrip("0")
+        if len(digits) > len(str(MAX_PROVIDER_PAUSE_SECONDS)):
+            return MAX_PROVIDER_PAUSE_SECONDS + 1
+        return int(digits or "0")
     if not header or len(header) > 64:
         return 0
     try:
@@ -101,10 +112,13 @@ def _retry_after(
         parameters = body.get("parameters")
         if isinstance(parameters, dict):
             requested = parameters.get("retry_after")
-            if type(requested) is int and requested > 0:
+            if requested is _OVERSIZED_POSITIVE_INTEGER:
+                delay = MAX_PROVIDER_PAUSE_SECONDS + 1
+            elif type(requested) is int and requested > 0:
                 delay = max(delay, requested)
     if delay > MAX_PROVIDER_RETRY_SECONDS:
-        return TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT)
+        finite_pause = delay if delay <= MAX_PROVIDER_PAUSE_SECONDS else None
+        return TransportOutcome(TransportResult.RETRY_AFTER_EXCEEDS_LIMIT, finite_pause)
     return TransportOutcome(TransportResult.RATE_LIMITED, delay or None)
 
 

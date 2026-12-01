@@ -233,10 +233,11 @@ available for review and excluded from the new threshold because their
 correlation metadata is missing. New observations enter the threshold as
 they are recorded.
 
-Startup transactionally upgrades supported unversioned and version 1 SQLite
-schemas to version 2. Version 2 adds local notification state. The upgrade
-also adds any legacy observation indexes and preserves stored
-observations, their IDs, and the existing checkpoint. An unsupported newer
+Startup transactionally upgrades supported unversioned, version 1 and version 2
+SQLite schemas to version 3. Version 3 adds one provider throttling record
+and preserves existing notification records, observations, their IDs, and
+the checkpoint. Supported older schemas also get the legacy observation
+indexes and notification table. An unsupported newer
 version or unrecognized schema stops startup with a diagnostic. Building
 the index on a large existing database can take time and available disk
 space.
@@ -352,10 +353,9 @@ family equals the threshold in the five-minute ingestion window. Counts
 above the threshold do not create new intents. Each rule family can queue
 one intent per five minutes across all addresses, including after restart.
 This limits bursts, but separate sources in the same family can suppress
-one another's eligible intents. Local observations and threshold output
-continue without labeling suppression. The queue keeps no per-event
-suppression record. All modes retain the original detection and response
-behavior.
+one another's eligible intents. Above-threshold activity continues to
+produce local observations and threshold output while remaining ineligible
+for additional intents. The queue keeps no per-event suppression record.
 
 The transport payload contains a local notification ID, rule family,
 observation count, window duration, and UTC ingestion timestamp. It omits
@@ -380,13 +380,35 @@ and explicitly marks up to 100 stale intents as expired and removes up to
 100 old terminal records per check. Bounds apply to rows. SQLite can retain
 freed pages for reuse.
 
+### Local notification health
+
+The monitor reports a local health summary at startup and when its periodic
+check finds a changed snapshot. It shows admission mode, queue saturation,
+retained counts by delivery state, expired intents, and the recorded
+provider pause or operator hold. Aggregate admission counters distinguish
+disabled, threshold-ineligible, cooldown, capacity, and storage-failure
+decisions and successful queues. These counters reset on monitor restart.
+Queue and outcome counts, expiry evidence, and provider pauses are durable
+subject to their retention rules. Throttling pauses dispatch while eligible
+local admissions and observation processing can continue.
+
+Health reports delivery as unavailable in the monitor. A persisted
+`attempted` row represents a claim, and the provider pause is recorded
+local state. Neither requires a network probe or implies provider health.
+The summary contains no source addresses, raw evidence, credentials, or
+per-event suppression records.
+
 ### Telegram transport and isolated delivery
 
-The adapter and delivery loop are verified with mocked HTTPS and fake
-transports. The CLI remains queue-only and does not start the delivery
-loop, use Telegram credentials, or send messages. Future activation
-requires separate approval, a single supervised delivery owner per state
-database, and verification of operational time limits and shutdown.
+The adapter and supervised loop are verified with mocked HTTPS and synthetic
+workers. The monitor CLI remains queue-only and starts no delivery owner.
+The supervised entry point runs outside the monitor under a single
+delivery owner per state database. Each attempt starts one disposable,
+unprivileged Python process using the standard-library spawn context.
+A transport's explicit configuration is passed in memory through private
+bootstrap IPC. Credentials are excluded from process arguments, temporary
+files, diagnostics, and SQLite. The child returns one bounded, sanitized
+outcome over an anonymous pipe.
 
 The transport accepts an explicitly supplied bot token and numeric chat
 ID. The token must contain a decimal bot ID, a colon, and a bounded
@@ -411,24 +433,43 @@ failures, authentication and authorization failures, redirects, and
 explicit non-retryable rejections are permanent. Interrupted writes,
 read timeouts, ambiguous server errors, and malformed acknowledgements
 are uncertain and are never automatically resent. HTTP 429 or an explicit
-API rate-limit response can be retried. The schedule uses the later of
-the local backoff and any valid provider interval for that intent, up to
-15 minutes. A valid longer wait ends the intent without retrying early.
-Missing or invalid intervals use the local backoff. The three-attempt
-limit and 24-hour expiry still apply. Provider-wide throttling remains
-part of activation planning.
+API rate-limit response pauses the whole queue. A valid interval up to
+15 minutes can extend the per-intent retry beyond the local 30-second or
+two-minute backoff. Missing or invalid intervals use the local backoff.
+An interval longer than 15 minutes ends the affected intent. Finite
+provider waits up to 30 days are still honored for all other intents.
+Valid longer intervals require operator review and create a durable hold.
+The three-attempt limit and 24-hour expiry still apply. A provider pause
+survives restart, intent expiry, and retry exhaustion. The pause and
+delivery outcome are committed together. Finite pauses use UTC and end
+when the stored timestamp is reached. Version 2 upgrades preserve known
+pending rate-limit waits and hold for retained overlong waits whose
+interval is unavailable.
 
 The delivery loop claims at most one due intent per poll and waits one
 second between polls. The claim commits before the transport call, which
-runs outside a SQLite transaction. A stop request wakes an idle loop and
-lets an in-flight call finish. An outcome storage error stops the loop.
-On restart after the prior owner exits, any unfinished attempt becomes
-uncertain and is skipped, including when the provider may have accepted
-a request before the outcome was committed. Other pending work survives.
-There is no exactly-once delivery guarantee. Socket timeouts bound
-inactivity and cannot guarantee a wall-clock deadline for DNS or a
-slowly progressing response. Future supervision must enforce an outer
-deadline without tying monitor shutdown to delivery.
+runs outside a SQLite transaction. The attempt's 15-second monotonic
+deadline starts before process creation and covers worker startup,
+resolution, TLS, request transmission, response processing, and validation.
+At expiry the child is killed and the supervisor allows one second for
+cleanup. The child also watches the deadline and the owner process.
+If native startup or reaping stalls, the launcher keeps its slot and
+excludes replacement workers. A late child checks the deadline before
+calling the transport. These boundaries depend on the operating system
+scheduling and terminating the process.
+
+A stop request wakes an idle loop and lets an in-flight attempt complete
+within its deadline. An outcome storage error stops the loop. A terminated
+worker or abandoned claim is uncertain and is never automatically resent.
+When its provider response could have been lost, the queue enters a
+durable operator hold so other work cannot bypass a possible rate limit.
+Other pending work survives subject to expiry. Provider acceptance and
+process termination cannot establish exactly-once delivery.
+
+Activation requires separate approval, a deployment procedure for the
+single unprivileged delivery owner and credential provisioning, and a
+verified operator procedure for reviewing and releasing holds. A live
+provider and its deployment lifecycle have not been verified.
 
 ## Current limitations
 
