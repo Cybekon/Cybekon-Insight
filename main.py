@@ -33,6 +33,8 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
     log_path = config["log_path"]
     threshold = config["threshold"]
     response_mode = config["response_mode"]
+    notification_mode = config["notification_mode"]
+    notification_threshold = threshold if notification_mode == "queue" else None
 
     print("[MONITOR] Initializing local state.", flush=True)
     print(
@@ -40,6 +42,7 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
         f"in {WINDOW_MINUTES} minutes"
     )
     print(f"Response mode: {response_mode}")
+    print(f"Notification mode: {notification_mode}")
 
     engine = DetectionEngine()
 
@@ -47,21 +50,29 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
         db = SecurityDB()
         saved = db.load_checkpoint()
         maintenance = RetentionMaintenance(config["retention_days"], db.purge_expired)
-        maintenance.run_if_due()
+
+        def maintain() -> None:
+            maintenance.run_if_due()
+            db.notifications.maintain_if_due()
+
+        maintain()
         with closing(tail_file(
-            log_path, saved, db.advance_checkpoint, on_idle=maintenance.run_if_due,
+            log_path, saved, db.advance_checkpoint, on_idle=maintain,
             stop_requested=stop_requested,
         )) as records:
             for record in records:
                 if stop_requested():
                     break
-                maintenance.run_if_due()
+                maintain()
                 event = engine.detect(record.text)
                 if event is None:
                     db.advance_checkpoint(record.progress)
                     continue
 
-                record_event = partial(db.record_and_count, progress=record.progress)
+                record_event = partial(
+                    db.record_and_count, progress=record.progress,
+                    notification_threshold=notification_threshold,
+                )
                 decision = correlate(event, threshold, record_event)
                 ip = event.ip
                 print(

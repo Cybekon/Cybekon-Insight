@@ -35,6 +35,7 @@ def isolated_monitor(tmp_path, monkeypatch):
     monkeypatch.setenv("THRESHOLD", "2")
     monkeypatch.delenv("RESPONSE_MODE", raising=False)
     monkeypatch.delenv("EVENT_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("NOTIFICATION_MODE", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN", "synthetic-telegram-marker")
     monkeypatch.setenv("CHAT_ID", "synthetic-chat-marker")
     monkeypatch.setattr(
@@ -130,6 +131,33 @@ def test_threshold_through_entry_point(
         ("ssh_failed_password", "192.0.2.10", FIRST_EVENT),
         ("invalid_user", "192.0.2.10", SECOND_EVENT),
     ]
+
+
+@pytest.mark.parametrize(("setting", "expected"), [(None, 0), ("disabled", 0), ("queue", 1)])
+def test_notification_modes_through_entry_point(
+    setting, expected, isolated_monitor, monkeypatch, capsys
+):
+    if setting is not None:
+        monkeypatch.setenv("NOTIFICATION_MODE", setting)
+    append_at_first_poll(monkeypatch, isolated_monitor, [FIRST_EVENT, SECOND_EVENT, FIRST_EVENT])
+    assert run_entry_point() == 0
+    with closing(sqlite3.connect(DATABASE)) as connection:
+        rows = connection.execute(
+            "SELECT observation_id, state, attempts FROM notification_intents"
+        ).fetchall()
+    assert rows == [(2, "pending", 0)] * expected
+    assert len(recorded_events()) == 3
+    assert f"Notification mode: {setting or 'disabled'}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("setting", ["", "telegram", "synthetic-private-value"])
+def test_invalid_notification_mode_stops_before_state_access(
+    setting, isolated_monitor, monkeypatch, capsys
+):
+    monkeypatch.setenv("NOTIFICATION_MODE", setting)
+    assert run_entry_point() == 2
+    assert not DATABASE.exists()
+    assert capsys.readouterr().out == "[CONFIG ERROR] NOTIFICATION_MODE must be disabled or queue.\n"
 
 
 @pytest.mark.parametrize("setting", ["", " ", "live", "enforce", "invalid-setting"])

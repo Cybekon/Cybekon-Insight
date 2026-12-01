@@ -1,14 +1,16 @@
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime
 
 from src.checkpoints import Checkpoint, CheckpointError, Progress
 from src.events import DetectionEvent
+from src.notification_store import NotificationStore, enqueue, prepare_notification_schema
+from src.notifications import EnqueueOutcome, should_queue
 from src.retention import RETENTION_BATCH_SIZE
-from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite
+from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _CORRELATION_COLUMNS = ("rule_family", "log_source", "event_time")
 _ALERT_COLUMNS = {
     "id": ("INTEGER", 1),
@@ -74,12 +76,6 @@ _SELECT_EXPIRED = f"""
 """
 
 
-def _utc_text(instant: datetime) -> str:
-    if instant.utcoffset() is None:
-        raise ValueError("Expected a timezone-aware timestamp")
-    return instant.astimezone(timezone.utc).isoformat(sep=" ", timespec="microseconds")
-
-
 def _checkpoint_values(checkpoint: Checkpoint) -> tuple[str, str, str, int, str, bool, int]:
     return (
         checkpoint.source, checkpoint.identity, checkpoint.generation, checkpoint.offset,
@@ -93,7 +89,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str,
 
 def _upgrade_schema(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, SCHEMA_VERSION):
+    if version not in (0, 1, SCHEMA_VERSION):
         raise StorageSchemaError(f"Unsupported SQLite schema version {version}.")
     tables = {
         row[0] for row in connection.execute(
@@ -120,15 +116,24 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
     ):
         raise StorageSchemaError("SQLite state has an unrecognized monitor schema.")
 
-    if version == SCHEMA_VERSION:
+    if version != 0:
         indexes = {row[1] for row in connection.execute("PRAGMA index_list(alerts)")}
         if (
             alerts != full_alerts or checkpoint != _CHECKPOINT_COLUMNS
             or not {"alerts_correlation_idx", "alerts_retention_idx"} <= indexes
         ):
             raise StorageSchemaError("SQLite state is missing required schema objects.")
-        return
+    else:
+        _upgrade_legacy_observations(connection, alerts)
 
+    prepare_notification_schema(connection, create=version < SCHEMA_VERSION)
+    if version < SCHEMA_VERSION:
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _upgrade_legacy_observations(
+    connection: sqlite3.Connection, alerts: dict[str, tuple[str, int]]
+) -> None:
     connection.execute("""
         CREATE TABLE IF NOT EXISTS alerts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -163,7 +168,6 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
             version INTEGER NOT NULL
         )
     """)
-    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 class SecurityDB:
@@ -174,6 +178,8 @@ class SecurityDB:
         path = prepare_state(db_folder, db_name)
         self.db_path = str(path)
         self._uri = path.as_uri() + "?mode=rw"
+        self.notifications = NotificationStore(self._uri)
+        self._notification_degraded: EnqueueOutcome | None = None
         self.setup_db()
 
     def setup_db(self) -> None:
@@ -206,7 +212,7 @@ class SecurityDB:
 
     def purge_expired(self, cutoff: datetime) -> int:
         """Delete one bounded batch strictly older than an approved UTC cutoff."""
-        upper = _utc_text(cutoff)
+        upper = utc_text(cutoff)
 
         def purge(connection: sqlite3.Connection) -> int:
             return connection.execute(
@@ -223,15 +229,16 @@ class SecurityDB:
         window_start: datetime,
         *,
         progress: Progress | None = None,
+        notification_threshold: int | None = None,
     ) -> int:
-        """Commit the observation, correlation count and any log progress together."""
-        upper = _utc_text(ingested_at)
-        lower = _utc_text(window_start)
-        occurred = _utc_text(event.occurred_at) if event.occurred_at is not None else None
+        """Commit the observation, eligible intent and log progress together."""
+        upper = utc_text(ingested_at)
+        lower = utc_text(window_start)
+        occurred = utc_text(event.occurred_at) if event.occurred_at is not None else None
         family = event.family
 
-        def record(connection: sqlite3.Connection) -> int:
-            connection.execute(
+        def record(connection: sqlite3.Connection) -> tuple[int, EnqueueOutcome | None]:
+            cursor = connection.execute(
                 """
                 INSERT INTO alerts (
                     timestamp, rule_name, ip_address, message, rule_family, log_source, event_time
@@ -242,8 +249,31 @@ class SecurityDB:
             count = connection.execute(
                 _COUNT_CORRELATED, (event.ip, family, lower, upper)
             ).fetchone()[0]
+            disposition = None
+            if should_queue(count, notification_threshold):
+                connection.execute("SAVEPOINT enqueue_notification")
+                try:
+                    disposition = enqueue(
+                        connection, observation_id=cursor.lastrowid, family=family,
+                        count=count, since=lower, created=upper,
+                        window_seconds=int((ingested_at - window_start).total_seconds()),
+                    )
+                except sqlite3.Error:
+                    if not connection.in_transaction:
+                        raise
+                    connection.execute("ROLLBACK TO enqueue_notification")
+                    disposition = EnqueueOutcome.STORAGE_FAILURE
+                connection.execute("RELEASE enqueue_notification")
             if progress is not None:
                 self._advance(connection, progress)
-            return count
+            return count, disposition
 
-        return run_sqlite(self._uri, "observation and checkpoint commit", record, write=True)
+        count, disposition = run_sqlite(self._uri, "observation and checkpoint commit", record, write=True)
+        if disposition == EnqueueOutcome.QUEUED:
+            self._notification_degraded = None
+        elif disposition in (EnqueueOutcome.CAPACITY, EnqueueOutcome.STORAGE_FAILURE):
+            if disposition != self._notification_degraded:
+                reason = "queue capacity reached" if disposition == EnqueueOutcome.CAPACITY else "local queue write failed"
+                print(f"[NOTIFICATION] Degraded: {reason}. Eligible intents can be skipped.")
+            self._notification_degraded = disposition
+        return count

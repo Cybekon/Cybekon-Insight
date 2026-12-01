@@ -3,6 +3,7 @@ import sqlite3
 import stat
 from collections.abc import Callable
 from contextlib import closing
+from datetime import datetime, timezone
 from enum import IntEnum
 from pathlib import Path
 from time import sleep
@@ -39,6 +40,12 @@ class StorageSchemaError(sqlite3.DatabaseError):
 
 class StorageCommitError(sqlite3.OperationalError):
     """The caller must recover using the persisted database state."""
+
+
+def utc_text(instant: datetime) -> str:
+    if instant.utcoffset() is None:
+        raise ValueError("Expected a timezone-aware timestamp")
+    return instant.astimezone(timezone.utc).isoformat(sep=" ", timespec="microseconds")
 
 
 def _primary_code(error: sqlite3.Error) -> int | None:

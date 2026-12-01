@@ -233,8 +233,9 @@ available for review and excluded from the new threshold because their
 correlation metadata is missing. New observations enter the threshold as
 they are recorded.
 
-Startup transactionally upgrades supported unversioned SQLite schemas to
-schema version 1 and adds an index for retention. It preserves stored
+Startup transactionally upgrades supported unversioned and version 1 SQLite
+schemas to version 2. Version 2 adds local notification state. The upgrade
+also adds any legacy observation indexes and preserves stored
 observations, their IDs, and the existing checkpoint. An unsupported newer
 version or unrecognized schema stops startup with a diagnostic. Building
 the index on a large existing database can take time and available disk
@@ -330,15 +331,67 @@ workload.
 An empty or unsupported value stops startup with a configuration error.
 Both modes record the original detection event and report thresholds locally.
 Simulation runs without firewall commands or applied rules. Live firewall
-enforcement is currently unavailable. Telegram delivery is temporarily
-disabled pending notification development and verification. Existing Telegram
-settings have no effect on monitoring or simulation.
+enforcement is currently unavailable. Telegram settings have no effect on
+monitoring, simulation, or the local notification queue.
 
 Older versions could include a configured bot token in notification error
 output. Historical exposure is unverified. If you used Telegram with an older
 version, revoke the old token through BotFather, generate a replacement, and
 update any authorized consumers of that bot. Treat any retained logs that may
 contain the old token as sensitive.
+
+## Local notification queue
+
+`NOTIFICATION_MODE=disabled` is the default. Set `NOTIFICATION_MODE=queue`
+to record notification intents in SQLite. An empty or unsupported value
+fails configuration validation. The CLI has no delivery provider or outbound
+network path. Both modes maintain existing queue records locally.
+
+An intent is eligible when the count for a canonical source address and rule
+family equals the threshold in the five-minute ingestion window. Counts
+above the threshold do not create new intents. Each rule family can queue
+one intent per five minutes across all addresses, including after restart.
+This intentionally suppresses some eligible events during bursts. All modes
+retain the original detection and response behavior.
+
+The transport payload contains a local notification ID, rule family,
+observation count, window duration, and UTC ingestion timestamp. It omits
+the source address, original event time, raw evidence, paths, and credentials.
+The database separately records the associated observation ID for local review.
+Observation history and queue state have independent retention, so a related
+observation can expire first. If a provider is later enabled, even the
+minimized fields can expose detection activity to the recipient and provider.
+Source addresses in local observation history may be sensitive.
+
+The observation, matching intent and checkpoint commit together. When an
+intent cannot be stored and SQLite can roll back just the queue write, the
+monitor reports degraded notification handling and commits observation
+progress. A shared database failure retains the monitor's existing recovery
+policy. The cap is 256 nonterminal intents and 8,192 records in total.
+Reaching either cap skips new eligible intents with a local degradation
+diagnostic and preserves existing records.
+
+Queue-only operation records pending intents. The separate delivery
+component, exercised with fake transports, claims at most one due intent per
+call and records it as attempted before invoking the transport outside the
+SQLite transaction. An acknowledged result from the transport records
+provider acceptance. Human receipt and reading remain unverified. Known
+retryable failures are retried after 30 seconds and then two minutes, with
+three attempts at most. Permanent and uncertain outcomes are terminal.
+On dispatcher recovery after an interrupted attempt, the result becomes
+uncertain and is skipped for automatic retries. Earlier pending work and retry
+schedules survive restart. This provides no exactly-once external delivery
+guarantee.
+
+Pending and retryable work expires after 24 hours. Terminal records are kept
+for seven days from the outcome. Local maintenance runs about once a minute
+and explicitly marks up to 100 stale intents as expired and removes up to
+100 old terminal records per check. Bounds apply to rows. SQLite can retain
+freed pages for reuse.
+
+Provider activation, Telegram acknowledgement validation and network timeout
+and rate-limit handling remain future work. Any live integration needs a
+delivery lifecycle isolated from monitor latency and shutdown.
 
 ## Current limitations
 
