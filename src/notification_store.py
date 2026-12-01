@@ -1,11 +1,19 @@
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from time import monotonic
 
 from src import correlation
+from src.delivery_lock import delivery_lock
 from src.notifications import (
     DeliveryState, EnqueueOutcome, NotificationPayload, TransportOutcome, TransportResult,
+)
+from src.provider_control import (
+    HoldControlError, HoldReason, HoldRelease, ProviderStatus, extend_pause,
+    prepare_provider_schema, read_provider_status, release_hold, set_hold, valid_hold_id,
 )
 from src.sqlite_state import StorageSchemaError, run_sqlite, utc_text
 
@@ -76,62 +84,6 @@ def prepare_notification_schema(connection: sqlite3.Connection, *, create: bool)
         raise StorageSchemaError("SQLite state has an unrecognized notification schema.")
 
 
-def _extend_provider_throttle(connection: sqlite3.Connection, not_before: str | None) -> None:
-    # A missing row permits work. NULL is an operator hold, not an expired pause.
-    connection.execute("""
-        INSERT INTO notification_provider (slot, not_before) VALUES (1, ?)
-        ON CONFLICT(slot) DO UPDATE SET not_before = CASE
-            WHEN notification_provider.not_before IS NULL OR excluded.not_before IS NULL THEN NULL
-            ELSE MAX(notification_provider.not_before, excluded.not_before)
-        END
-    """, (not_before,))
-
-
-def prepare_provider_schema(connection: sqlite3.Connection, *, create: bool) -> None:
-    existing = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE name = 'notification_provider'"
-    ).fetchone()
-    if create:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS notification_provider (
-                slot INTEGER PRIMARY KEY CHECK (slot = 1),
-                not_before TEXT
-            )
-        """)
-
-    columns = {
-        row[1]: (row[2].upper(), row[5])
-        for row in connection.execute("PRAGMA table_info(notification_provider)")
-    }
-    if columns != {"slot": ("INTEGER", 1), "not_before": ("TEXT", 0)} or connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'notification_provider'"
-    ).fetchone():
-        raise StorageSchemaError("SQLite state has an unrecognized notification provider schema.")
-
-    if create and existing is None:
-        hold, latest = connection.execute("""
-            SELECT MAX(CASE WHEN failure_category = 'retry_after_exceeds_limit' THEN 1 ELSE 0 END),
-                   MAX(CASE WHEN state = 'retryable_failure' AND failure_category = 'rate_limited'
-                       THEN next_attempt_at END)
-            FROM notification_intents
-        """).fetchone()
-        if hold or latest is not None:
-            _extend_provider_throttle(connection, None if hold else latest)
-
-
-def _provider_pause(connection: sqlite3.Connection, instant: str) -> tuple[str | None, bool]:
-    row = connection.execute("SELECT not_before FROM notification_provider WHERE slot = 1").fetchone()
-    if row is None:
-        return None, False
-    value = row[0]
-    try:
-        if type(value) is not str or utc_text(datetime.fromisoformat(value)) != value:
-            return None, True
-    except (ValueError, OverflowError):
-        return None, True
-    return (value if value > instant else None), False
-
-
 def enqueue(
     connection: sqlite3.Connection,
     *,
@@ -177,27 +129,38 @@ class NotificationHealth:
     saturated: bool
     provider_pause_until: str | None
     provider_hold: bool
+    provider_hold_reason: str | None
     admission_counts: tuple[tuple[str, int], ...]
 
 
 class NotificationStore:
     """Share the monitor database through short, independent transactions."""
 
-    def __init__(self, uri: str):
-        self._uri = uri
+    def __init__(self, path: Path, *, read_only: bool = False):
+        self._uri = path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
+        self._owner_lock = path.with_name(path.name + ".delivery-owner.lock")
+        self.worker_lock = path.with_name(path.name + ".delivery-worker.lock")
         self._next_maintenance = 0.0
         self._maintenance_failed = False
         self._admission_counts: dict[EnqueueOutcome, int] = {}
         self._last_health: NotificationHealth | None = None
         self._health_failed = False
 
+    @contextmanager
+    def delivery_ownership(self) -> Iterator[None]:
+        with delivery_lock(self._owner_lock):
+            # A prior owner's worker may still be unwinding after owner exit.
+            with delivery_lock(self.worker_lock):
+                pass
+            yield
+
     def claim(self, now: datetime) -> Attempt | None:
         instant = utc_text(now)
         cutoff = utc_text(now - PENDING_AGE)
 
         def claim_due(connection: sqlite3.Connection) -> Attempt | None:
-            until, hold = _provider_pause(connection, instant)
-            if hold or until is not None:
+            provider = read_provider_status(connection, instant)
+            if provider.invalid or provider.hold is not None or provider.pause_until is not None:
                 return None
             row = connection.execute(f"""
                 SELECT id, rule_family, observation_count, window_seconds, created_at, attempts
@@ -260,30 +223,75 @@ class NotificationStore:
             if result == TransportResult.RATE_LIMITED or (
                 result == TransportResult.RETRY_AFTER_EXCEEDS_LIMIT and retry_after_seconds is not None
             ):
-                _extend_provider_throttle(connection, utc_text(now + backoff))
+                extend_pause(connection, utc_text(now + backoff))
+            elif result == TransportResult.RETRY_AFTER_EXCEEDS_LIMIT:
+                set_hold(connection, HoldReason.OVERLONG_INTERVAL)
             elif result in (
-                TransportResult.RETRY_AFTER_EXCEEDS_LIMIT,
                 TransportResult.DEADLINE_EXCEEDED, TransportResult.WORKER_INTERRUPTED,
             ):
-                _extend_provider_throttle(connection, None)
+                set_hold(connection, HoldReason.UNCERTAIN_OUTCOME)
 
         run_sqlite(self._uri, "notification outcome", finish_attempt, write=True)
         return state
 
     def recover_interrupted(self, now: datetime) -> int:
-        """Recover at dispatcher startup, after the previous dispatcher has stopped."""
+        """Recover abandoned claims while excluding delivery owners and workers."""
+        with self.delivery_ownership():
+            return self._recover_interrupted(now)
+
+    def _recover_interrupted(self, now: datetime) -> int:
         def recover(connection: sqlite3.Connection) -> int:
+            instant = utc_text(now)
+            if read_provider_status(connection, instant).invalid:
+                raise HoldControlError("Provider control state is invalid. Preserve the state for repair.")
             recovered = connection.execute("""
                 UPDATE notification_intents
                 SET state = 'uncertain', failure_category = 'interrupted_attempt', updated_at = ?
                 WHERE state = 'attempted'
-            """, (utc_text(now),)).rowcount
+            """, (instant,)).rowcount
             if recovered:
                 # The lost outcome could have been a rate limit whose interval never committed.
-                _extend_provider_throttle(connection, None)
+                set_hold(connection, HoldReason.ABANDONED_ATTEMPT)
             return recovered
 
         return run_sqlite(self._uri, "notification recovery", recover, write=True)
+
+    def validate_control_schema(self, version: int) -> None:
+        def validate(connection: sqlite3.Connection) -> None:
+            connection.execute("BEGIN")
+            if connection.execute("PRAGMA user_version").fetchone()[0] != version:
+                raise StorageSchemaError("Notification controls require the current state schema.")
+            prepare_notification_schema(connection, create=False)
+            prepare_provider_schema(connection, create=False)
+
+        run_sqlite(self._uri, "notification control validation", validate)
+
+    @staticmethod
+    def _active_claim(connection: sqlite3.Connection) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM notification_intents WHERE state = 'attempted' LIMIT 1"
+        ).fetchone() is not None
+
+    def operator_status(self, now: datetime) -> tuple[ProviderStatus, bool]:
+        def inspect(connection: sqlite3.Connection) -> tuple[ProviderStatus, bool]:
+            connection.execute("BEGIN")
+            return read_provider_status(connection, utc_text(now)), self._active_claim(connection)
+
+        return run_sqlite(self._uri, "notification control status", inspect)
+
+    def release_operator_hold(
+        self, now: datetime, expected_hold_id: str, *, confirm_provider_clear: bool,
+    ) -> HoldRelease:
+        if confirm_provider_clear is not True or not valid_hold_id(expected_hold_id):
+            raise HoldControlError("Hold release requires a reviewed hold identifier and provider-clear confirmation.")
+
+        def release(connection: sqlite3.Connection) -> HoldRelease:
+            if self._active_claim(connection):
+                raise HoldControlError("An attempted intent remains. Recover abandoned delivery before release.")
+            return release_hold(connection, utc_text(now), expected_hold_id)
+
+        with self.delivery_ownership(), delivery_lock(self.worker_lock):
+            return run_sqlite(self._uri, "release notification hold", release, write=True)
 
     def maintain(self, now: datetime) -> tuple[int, int]:
         """Expire stale work explicitly and remove a bounded batch of old outcomes."""
@@ -347,13 +355,17 @@ class NotificationStore:
             pending = sum(states.get(state.value, 0) for state in (
                 DeliveryState.PENDING, DeliveryState.RETRYABLE_FAILURE, DeliveryState.ATTEMPTED,
             ))
-            until, hold = _provider_pause(connection, instant)
+            provider = read_provider_status(connection, instant)
+            reason = "invalid_state" if provider.invalid else None
+            if provider.hold is not None:
+                reason = provider.hold.reason.value
             return NotificationHealth(
                 states=tuple((state.value, states.get(state.value, 0)) for state in DeliveryState),
                 expired=sum(row[2] for row in rows),
                 saturated=total >= MAX_RECORDS or pending >= MAX_PENDING,
-                provider_pause_until=until,
-                provider_hold=hold,
+                provider_pause_until=provider.pause_until,
+                provider_hold=provider.hold is not None or provider.invalid,
+                provider_hold_reason=reason,
                 admission_counts=tuple(
                     (outcome.value, self._admission_counts.get(outcome, 0)) for outcome in EnqueueOutcome
                 ),
@@ -379,5 +391,6 @@ class NotificationStore:
         print(
             f"[NOTIFICATION] Local health mode={mode} delivery=unavailable_in_monitor "
             f"saturated={str(health.saturated).lower()} provider_throttle={provider} "
+            f"hold_reason={health.provider_hold_reason or 'none'} "
             f"expired={health.expired} {counts} | admission {admission}"
         )

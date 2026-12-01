@@ -130,7 +130,7 @@ def test_schema_v2_migration_preserves_rows_and_conservatively_seeds_throttle(tm
         assert query(db, "SELECT name FROM sqlite_master WHERE name = 'notification_provider'") == []
     else:
         reopened = SecurityDB(tmp_path)
-        assert query(reopened, "PRAGMA user_version") == [(3,)]
+        assert query(reopened, "PRAGMA user_version") == [(database.SCHEMA_VERSION,)]
         health = reopened.notifications.health(NOW)
         if legacy == "overlong":
             assert health.provider_hold
@@ -201,7 +201,7 @@ def test_invalid_throttle_timestamp_holds_delivery_and_is_not_reported(tmp_path,
     record(db)
     value = "/private/synthetic/state-path"
     with closing(sqlite3.connect(db.db_path)) as connection, connection:
-        connection.execute("INSERT INTO notification_provider VALUES (1, ?)", (value,))
+        connection.execute("INSERT INTO notification_provider (slot, not_before) VALUES (1, ?)", (value,))
     assert db.notifications.claim(NOW) is None
     db.notifications.report_monitor_health("queue")
     output = capsys.readouterr().out

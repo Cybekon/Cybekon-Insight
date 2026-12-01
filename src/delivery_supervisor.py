@@ -1,14 +1,18 @@
 import json
 import os
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime
 from multiprocessing import get_context, parent_process
 from multiprocessing.connection import Connection, wait
+from multiprocessing.context import BaseContext
 from multiprocessing.process import BaseProcess
+from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 
 from src.correlation import utc_now
+from src.delivery_lock import DeliveryBusyError, delivery_lock
 from src.notification_store import NotificationStore
 from src.notifications import (
     NotificationPayload, Transport, TransportOutcome, TransportResult, run_delivery, transport_outcome,
@@ -22,24 +26,34 @@ _RESULT_BYTES = 256
 _CANCEL_POLL_SECONDS = 0.05
 
 
-def _watch_owner(owner: int, deadline: float) -> None:
+def _watch_owner(owner: int, cancellation: Connection, deadline: float) -> None:
     try:
-        wait([owner], max(0, deadline - monotonic()))
+        wait([owner, cancellation], max(0, deadline - monotonic()))
     finally:
         # Either the owner exited or this worker reached its own deadline.
         os._exit(_DEADLINE_EXIT)
 
 
 def _deliver_in_child(
-    transport: Transport, payload: NotificationPayload, output: Connection, deadline: float,
+    transport: Transport, payload: NotificationPayload, output: Connection,
+    cancellation: Connection, worker_lock: Path | None, deadline: float,
 ) -> None:
     with output:
         try:
-            owner = parent_process()
-            if owner is None or monotonic() >= deadline or wait([owner.sentinel], 0):
-                return
-            Thread(target=_watch_owner, args=(owner.sentinel, deadline), daemon=True).start()
-            outcome = transport_outcome(transport(payload))
+            with ExitStack() as guards:
+                try:
+                    if worker_lock is not None:
+                        guards.enter_context(delivery_lock(worker_lock))
+                except DeliveryBusyError:
+                    outcome = TransportOutcome(TransportResult.WORKER_UNAVAILABLE)
+                else:
+                    owner = parent_process()
+                    if owner is None or monotonic() >= deadline or wait([owner.sentinel, cancellation], 0):
+                        return
+                    Thread(
+                        target=_watch_owner, args=(owner.sentinel, cancellation, deadline), daemon=True,
+                    ).start()
+                    outcome = transport_outcome(transport(payload))
             report = [outcome.result.value, outcome.retry_after_seconds]
             output.send_bytes(json.dumps(report).encode("ascii"))
         except BaseException:
@@ -69,11 +83,13 @@ class SupervisedTransport:
 
     def __init__(
         self, transport: Transport, *, timeout_seconds: float = ATTEMPT_TIMEOUT_SECONDS,
+        worker_lock: Path | None = None,
     ) -> None:
         if not 0 < timeout_seconds <= ATTEMPT_TIMEOUT_SECONDS:
             raise ValueError("Invalid notification attempt deadline.")
         self._transport = transport
         self._timeout = timeout_seconds
+        self._worker_lock = worker_lock
         self._lock = Lock()
         self._child: BaseProcess | None = None
 
@@ -81,6 +97,12 @@ class SupervisedTransport:
         if not self._lock.acquire(blocking=False):
             return TransportResult.WORKER_UNAVAILABLE
         deadline = monotonic() + self._timeout
+        context = get_context("spawn")
+        try:
+            stop_reader, stop_writer = context.Pipe(duplex=False)
+        except OSError:
+            self._lock.release()
+            return TransportResult.WORKER_UNAVAILABLE
         cancelled, finished = Event(), Event()
         result: TransportResult | TransportOutcome = TransportResult.WORKER_INTERRUPTED
 
@@ -91,10 +113,11 @@ class SupervisedTransport:
                     result = TransportResult.WORKER_UNAVAILABLE
                 else:
                     self._child = None
-                    result = self._attempt(payload, deadline, cancelled)
+                    result = self._attempt(context, payload, deadline, cancelled, stop_reader)
             except BaseException:
                 result = TransportResult.WORKER_INTERRUPTED
             finally:
+                stop_reader.close()
                 self._lock.release()
                 finished.set()
 
@@ -103,6 +126,8 @@ class SupervisedTransport:
         try:
             Thread(target=launch, daemon=True).start()
         except Exception:
+            stop_reader.close()
+            stop_writer.close()
             self._lock.release()
             return TransportResult.WORKER_UNAVAILABLE
         try:
@@ -110,14 +135,17 @@ class SupervisedTransport:
                 return result
             return TransportResult.DEADLINE_EXCEEDED
         finally:
+            # A late child checks this pipe after taking the worker lock and
+            # before calling the transport, even if its owner process is alive.
+            stop_writer.close()
             cancelled.set()
 
     def _attempt(
-        self, payload: NotificationPayload, deadline: float, cancelled: Event,
+        self, context: BaseContext, payload: NotificationPayload, deadline: float,
+        cancelled: Event, stop_reader: Connection,
     ) -> TransportResult | TransportOutcome:
         if monotonic() >= deadline or cancelled.is_set():
             return TransportResult.DEADLINE_EXCEEDED
-        context = get_context("spawn")
         try:
             reader, writer = context.Pipe(duplex=False)
         except OSError:
@@ -125,7 +153,7 @@ class SupervisedTransport:
         with reader, writer:
             child = context.Process(
                 target=_deliver_in_child,
-                args=(self._transport, payload, writer, deadline),
+                args=(self._transport, payload, writer, stop_reader, self._worker_lock, deadline),
                 daemon=True,
                 name="cybekon-notification-attempt",
             )
@@ -169,4 +197,5 @@ def run_supervised_delivery(
     timeout_seconds: float = ATTEMPT_TIMEOUT_SECONDS,
 ) -> None:
     """Run from the single authorized delivery owner's context, outside the monitor."""
-    run_delivery(store, SupervisedTransport(transport, timeout_seconds=timeout_seconds), stop, clock=clock)
+    supervised = SupervisedTransport(transport, timeout_seconds=timeout_seconds, worker_lock=store.worker_lock)
+    run_delivery(store, supervised, stop, clock=clock)

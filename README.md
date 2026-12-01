@@ -233,11 +233,13 @@ available for review and excluded from the new threshold because their
 correlation metadata is missing. New observations enter the threshold as
 they are recorded.
 
-Startup transactionally upgrades supported unversioned, version 1 and version 2
-SQLite schemas to version 3. Version 3 adds one provider throttling record
-and preserves existing notification records, observations, their IDs, and
-the checkpoint. Supported older schemas also get the legacy observation
-indexes and notification table. An unsupported newer
+Startup transactionally upgrades supported unversioned and version 1–3
+SQLite schemas to version 4. Version 4 preserves notification records,
+observations, their IDs, and the checkpoint. It adds hold identifiers,
+reasons, and one retained release record to provider state. A migrated
+hold whose original reason cannot be verified is labeled `legacy_unknown`.
+Supported older schemas also get the legacy observation indexes and
+notification table. An unsupported newer
 version or unrecognized schema stops startup with a diagnostic. Building
 the index on a large existing database can take time and available disk
 space.
@@ -355,7 +357,10 @@ one intent per five minutes across all addresses, including after restart.
 This limits bursts, but separate sources in the same family can suppress
 one another's eligible intents. Above-threshold activity continues to
 produce local observations and threshold output while remaining ineligible
-for additional intents. The queue keeps no per-event suppression record.
+for additional intents. This trade-off limits alert fatigue and state for
+the initial queue-only workflow. Use local observations and the aggregate
+cooldown and capacity counts when reviewing coverage. The queue keeps no
+per-source cooldown state or per-event suppression record.
 
 The transport payload contains a local notification ID, rule family,
 observation count, window duration, and UTC ingestion timestamp. It omits
@@ -403,8 +408,16 @@ per-event suppression records.
 The adapter and supervised loop are verified with mocked HTTPS and synthetic
 workers. The monitor CLI remains queue-only and starts no delivery owner.
 The supervised entry point runs outside the monitor under a single
-delivery owner per state database. Each attempt starts one disposable,
-unprivileged Python process using the standard-library spawn context.
+delivery owner per state database. OS-backed file locks on a trusted local
+filesystem prevent a second delivery owner from dispatching or recovering
+the first owner's claim. A separate worker lock protects provider activity
+while an owner is exiting. Each attempt starts one disposable, unprivileged
+Python process using the standard-library spawn context. The lock files
+persist and are reused. Keep them beside the database and leave them in
+place, including after a crash. A stale file does not imply a stale lock.
+Stop older delivery code before upgrading to schema v4 so every delivery
+process uses the same locking protocol. The monitor does not take these
+locks and can continue writing observations.
 A transport's explicit configuration is passed in memory through private
 bootstrap IPC. Credentials are excluded from process arguments, temporary
 files, diagnostics, and SQLite. The child returns one bounded, sanitized
@@ -459,17 +472,93 @@ calling the transport. These boundaries depend on the operating system
 scheduling and terminating the process.
 
 A stop request wakes an idle loop and lets an in-flight attempt complete
-within its deadline. An outcome storage error stops the loop. A terminated
+within its deadline. A canceled owner call also closes a private control
+pipe. A late child checks that pipe after acquiring its worker lock and
+before transport. An outcome storage error stops the loop. A terminated
 worker or abandoned claim is uncertain and is never automatically resent.
 When its provider response could have been lost, the queue enters a
 durable operator hold so other work cannot bypass a possible rate limit.
 Other pending work survives subject to expiry. Provider acceptance and
 process termination cannot establish exactly-once delivery.
 
-Activation requires separate approval, a deployment procedure for the
-single unprivileged delivery owner and credential provisioning, and a
-verified operator procedure for reviewing and releasing holds. A live
-provider and its deployment lifecycle have not been verified.
+### Local operator controls
+
+Run these commands using the same trusted state directory as the monitor.
+It is the directory containing the existing `security_events.db` file.
+Use the current application schema. The commands do not create or migrate
+databases, load `.env`, or contact a provider.
+
+```sh
+python -B -m src.notification_control --state-dir /var/lib/cybekon-insight/db status
+```
+
+`status` is read-only. Its JSON shows any still-active finite pause, the
+current hold identifier and reason, whether an attempted intent remains,
+and the most recent explicit release. An attempted row can be active or
+abandoned. An invalid control record is reported without its contents.
+Preserve damaged state for repair. Hold release cannot repair it.
+
+Stop the delivery owner and confirm it is stopped before recovery or
+release. The monitor may keep running. If a prior attempt was abandoned,
+run `recover` with the same `--state-dir`. Recovery records the attempt
+as uncertain and creates a hold. Inspect status again to obtain its current
+identifier. Both mutating commands refuse while an owner or worker holds
+the lock. Recovery and release never requeue uncertain intents.
+
+Release a hold only after reviewing its reason and independently confirming
+that provider requests may resume. An overlong or unknown provider wait
+requires particular care because the full interval may be unavailable.
+Replace `HOLD_ID` with the identifier from the current status output.
+
+```sh
+python -B -m src.notification_control --state-dir /var/lib/cybekon-insight/db \
+  release-hold --hold-id HOLD_ID --confirm-provider-clear
+```
+
+Release refuses a stale identifier, an attempted intent, an active finite
+provider pause, or invalid state. A successful release records the hold
+identifier, reason, and UTC timestamp atomically. The last release survives
+restart. Exit status 1 reports an operation or state failure, and status 2
+reports invalid arguments.
+
+### Linux delivery deployment preparation
+
+The [delivery configuration example](examples/notification-delivery.conf)
+contains only a disabled, non-secret setting. A future owner must explicitly
+select `telegram` and supply the protected `telegram_token` and
+`telegram_chat_id` files. The loader validates the provider, file type and
+size, POSIX file permissions, and credential formats before constructing
+the transport. Disabled mode does not look at the credential directory.
+The CLI has no provider enablement command.
+
+For a future systemd delivery owner, prefer service-scoped `LoadCredential=`
+files delivered under `CREDENTIALS_DIRECTORY`. Keep source credentials
+under restricted administrative access. Avoid secret values in unit text,
+general environment assignments, process arguments, or examples. The owner
+holds validated credentials in memory and passes them through private
+worker IPC. Rotate the bot token or destination while the owner is stopped,
+then restart it with the replaced protected files. Validate the service
+credential scope and rotation procedure on the intended host.
+
+Use a distinct service process under a dedicated unprivileged Cybekon
+account. Keep monitor egress disabled. Scope delivery egress to the
+intended TLS endpoint and its required name resolution, with no firewall
+capabilities for either process. The monitor example uses a private
+state directory and restrictive SQLite file modes. A separate delivery
+identity requires verified shared access to the database, SQLite sidecars,
+and both stable lock files without broadening access to credentials or
+raw logs. Validate permission, restart, and shutdown behavior on a trusted
+local filesystem. Future readiness should follow configuration validation,
+state checks, ownership acquisition, and abandoned-claim recovery.
+
+The application has been tested with mocked HTTPS, synthetic state, and
+unprivileged local workers on Windows and Ubuntu WSL2. A delivery service,
+its operating identity, credential mount, and network restrictions still
+require separately authorized Linux reference-host verification before
+activation. The generic queue, outcome, and worker interfaces can support
+other adapters. This version has one provider throttle per state database.
+Any future provider requires its own transport, credential, and operational
+validation before use.
 
 ## Current limitations
 

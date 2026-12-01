@@ -46,6 +46,8 @@ dist/
 *.db
 *.sqlite
 *.sqlite3
+*.delivery-owner.lock
+*.delivery-worker.lock
 
 # Operating system files
 .DS_Store

@@ -161,8 +161,10 @@ def test_unconfirmed_child_cleanup_keeps_slot_closed(monkeypatch, tmp_path):
     child = Mock(pid=123)
     child.is_alive.return_value = True
     child.kill.side_effect = PermissionError("synthetic termination failure")
+    context = get_context("spawn")
     never_spawn = Mock()
-    monkeypatch.setattr(delivery_supervisor, "get_context", never_spawn)
+    monkeypatch.setattr(context, "Process", never_spawn)
+    monkeypatch.setattr(delivery_supervisor, "get_context", lambda _method: context)
     transport = SupervisedTransport(SyntheticTransport(tmp_path / "synthetic"))
     transport._child = child
     assert transport(PAYLOAD) is TransportResult.WORKER_UNAVAILABLE

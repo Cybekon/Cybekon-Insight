@@ -4,15 +4,14 @@ from datetime import datetime
 
 from src.checkpoints import Checkpoint, CheckpointError, Progress
 from src.events import DetectionEvent
-from src.notification_store import (
-    NotificationStore, enqueue, prepare_notification_schema, prepare_provider_schema,
-)
+from src.notification_store import NotificationStore, enqueue, prepare_notification_schema
 from src.notifications import EnqueueOutcome, should_queue
+from src.provider_control import prepare_provider_schema
 from src.retention import RETENTION_BATCH_SIZE
 from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _CORRELATION_COLUMNS = ("rule_family", "log_source", "event_time")
 _ALERT_COLUMNS = {
     "id": ("INTEGER", 1),
@@ -91,7 +90,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str,
 
 def _upgrade_schema(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1, 2, SCHEMA_VERSION):
+    if version not in (0, 1, 2, 3, SCHEMA_VERSION):
         raise StorageSchemaError(f"Unsupported SQLite schema version {version}.")
     tables = {
         row[0] for row in connection.execute(
@@ -129,7 +128,10 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
         _upgrade_legacy_observations(connection, alerts)
 
     prepare_notification_schema(connection, create=version < 2)
-    prepare_provider_schema(connection, create=version < SCHEMA_VERSION)
+    if version == 3:
+        prepare_provider_schema(connection, create=False, upgrade=True)
+    else:
+        prepare_provider_schema(connection, create=version < 3)
     if version < SCHEMA_VERSION:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -181,7 +183,7 @@ class SecurityDB:
         path = prepare_state(db_folder, db_name)
         self.db_path = str(path)
         self._uri = path.as_uri() + "?mode=rw"
-        self.notifications = NotificationStore(self._uri)
+        self.notifications = NotificationStore(path)
         self._notification_degraded: EnqueueOutcome | None = None
         self.setup_db()
 

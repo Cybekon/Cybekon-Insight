@@ -106,7 +106,17 @@ def dispatch_once(
     stop_requested: Callable[[], bool] = lambda: False,
     clock: Callable[[], datetime] = correlation.utc_now,
 ) -> DeliveryState | None:
-    """Attempt at most one due intent. Run from a separate delivery context."""
+    """Attempt one due intent with exclusive ownership for the call."""
+    if stop_requested():
+        return None
+    with store.delivery_ownership():
+        return _dispatch_once(store, transport, stop_requested, clock)
+
+
+def _dispatch_once(
+    store: "NotificationStore", transport: Transport, stop_requested: Callable[[], bool],
+    clock: Callable[[], datetime],
+) -> DeliveryState | None:
     if stop_requested():
         return None
     attempt = store.claim(clock())
@@ -132,7 +142,8 @@ def run_delivery(
     """Run in the sole delivery owner's context after any previous owner has exited."""
     if stop.is_set():
         return
-    store.recover_interrupted(clock())
-    while not stop.is_set():
-        dispatch_once(store, transport, stop_requested=stop.is_set, clock=clock)
-        stop.wait(_DELIVERY_POLL_SECONDS)
+    with store.delivery_ownership():
+        store._recover_interrupted(clock())
+        while not stop.is_set():
+            _dispatch_once(store, transport, stop.is_set, clock)
+            stop.wait(_DELIVERY_POLL_SECONDS)

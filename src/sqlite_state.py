@@ -108,7 +108,7 @@ def _file_info(path: Path) -> os.stat_result | None:
     return info
 
 
-def prepare_state(folder: str | os.PathLike[str], filename: str) -> Path:
+def prepare_state(folder: str | os.PathLike[str], filename: str, *, create: bool = True) -> Path:
     """Create private state where supported and validate its local paths."""
     if (
         not filename
@@ -118,7 +118,8 @@ def prepare_state(folder: str | os.PathLike[str], filename: str) -> Path:
     ):
         raise StorageSchemaError("The SQLite database name must be a regular filename.")
     directory = Path(os.path.abspath(folder))
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or _is_reparse_point(info):
         raise StorageSchemaError("SQLite state requires a real, trusted directory.")
@@ -131,6 +132,8 @@ def prepare_state(folder: str | os.PathLike[str], filename: str) -> Path:
     if main is not None and main.st_size == 0:
         raise StorageSchemaError("SQLite database is empty. Preserve it for inspection and recovery.")
     if main is None:
+        if not create:
+            raise FileNotFoundError("An existing local state database is required.")
         if any(sidecars):
             raise StorageSchemaError("SQLite sidecars exist without their database. Preserve the state for recovery.")
         try:
@@ -146,7 +149,7 @@ def prepare_state(folder: str | os.PathLike[str], filename: str) -> Path:
     accessible = directory_mode & 0o077 or any(
         info is not None and info.st_mode & 0o077 for info in (main, *sidecars)
     )
-    if os.name == "posix" and accessible:
+    if create and os.name == "posix" and accessible:
         print("[STORAGE] Review existing state permissions. Use a directory private to the monitoring account.")
     return path
 
