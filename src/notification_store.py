@@ -147,22 +147,28 @@ class NotificationStore:
 
         return run_sqlite(self._uri, "notification claim", claim_due, write=True)
 
-    def finish(self, attempt: Attempt, result: TransportResult, now: datetime) -> DeliveryState:
+    def finish(
+        self, attempt: Attempt, result: TransportResult, now: datetime,
+        *, retry_after_seconds: int | None = None,
+    ) -> DeliveryState:
         retry_at = None
         category = result.value
         if result == TransportResult.ACCEPTED:
             state = DeliveryState.PROVIDER_ACCEPTED
             category = None
-        elif result == TransportResult.UNCERTAIN:
+        elif result in (TransportResult.UNCERTAIN, TransportResult.INVALID_RESPONSE):
             state = DeliveryState.UNCERTAIN
-        elif result == TransportResult.REJECTED:
+        elif result not in (TransportResult.UNAVAILABLE, TransportResult.RATE_LIMITED):
             state = DeliveryState.PERMANENT_FAILURE
         elif attempt.number == MAX_ATTEMPTS:
             state = DeliveryState.PERMANENT_FAILURE
             category = "retry_budget_exhausted"
         else:
             state = DeliveryState.RETRYABLE_FAILURE
-            retry_at = utc_text(now + RETRY_DELAYS[attempt.number - 1])
+            delay = RETRY_DELAYS[attempt.number - 1]
+            if retry_after_seconds is not None:
+                delay = max(delay, timedelta(seconds=retry_after_seconds))
+            retry_at = utc_text(now + delay)
 
         def finish_attempt(connection: sqlite3.Connection) -> None:
             updated = connection.execute("""

@@ -2,16 +2,17 @@ import sqlite3
 from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import pytest
 
-from src import database, notification_store
+from src import database, notification_store, sqlite_state
 from src.checkpoints import Checkpoint, CheckpointError, Progress
 from src.database import SecurityDB
 from src.events import DetectionEvent
-from src.notifications import DeliveryState, TransportResult, dispatch_once, should_queue
-from src.sqlite_state import StorageSchemaError, utc_text
+from src.notifications import DeliveryState, TransportResult, dispatch_once, run_delivery, should_queue
+from src.sqlite_state import StorageBusyError, StorageSchemaError, utc_text
 
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -179,6 +180,99 @@ def test_failed_outcome_write_preserves_committed_detection_and_does_not_resend(
     assert reopened.notifications.recover_interrupted(NOW) == 1
     assert dispatch_once(reopened.notifications, transport, clock=lambda: NOW) is None
     transport.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("result", "end_state", "category"),
+    [
+        (TransportResult.ACCEPTED, "provider_accepted", None),
+        (TransportResult.UNCERTAIN, "uncertain", "transport_outcome_unknown"),
+    ],
+)
+def test_isolated_worker_finishes_in_flight_without_blocking_monitor(
+    tmp_path, checkpoint, result, end_state, category
+):
+    db = SecurityDB(tmp_path)
+    record(db, progress=Progress(None, checkpoint))
+    record(db, NOW + WINDOW)
+    stop, entered, release = Event(), Event(), Event()
+
+    def blocked_transport(_payload):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("The test did not release its fake transport.")
+        return result
+
+    transport = Mock(side_effect=blocked_transport)
+    worker = Thread(
+        target=run_delivery, args=(SecurityDB(tmp_path).notifications, transport, stop),
+        kwargs={"clock": lambda: NOW + WINDOW}, daemon=True,
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert outcomes(db)[0] == ("attempted", 1, None, None)
+        advanced = replace(checkpoint, offset=16)
+        assert record(db, NOW + WINDOW, threshold=None, progress=Progress(checkpoint, advanced)) == 2
+        assert db.load_checkpoint() == advanced
+        stop.set()
+        assert worker.is_alive()
+    finally:
+        stop.set()
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert outcomes(db) == [
+        (end_state, 1, category, None), ("pending", 0, None, utc_text(NOW + WINDOW))
+    ]
+    transport.assert_called_once()
+
+
+def test_delivery_lifecycle_stops_on_outcome_storage_error_and_recovers_on_restart(
+    tmp_path, checkpoint, monkeypatch
+):
+    db = SecurityDB(tmp_path)
+    record(db, progress=Progress(None, checkpoint))
+    record(db, NOW + WINDOW)
+    clock = lambda: NOW + WINDOW
+    monkeypatch.setattr(sqlite_state, "BUSY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(sqlite_state, "RETRY_DELAYS", ())
+    # A rollback-journal reader permits the outcome write but prevents its commit.
+    with closing(sqlite3.connect(db.db_path, isolation_level=None)) as reader:
+        def accept_and_hold_read_lock(_payload):
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM alerts").fetchone()
+            return TransportResult.ACCEPTED
+
+        failing = Mock(side_effect=accept_and_hold_read_lock)
+        with pytest.raises(StorageBusyError, match="during notification outcome"):
+            run_delivery(db.notifications, failing, Event(), clock=clock)
+    failing.assert_called_once()
+    assert outcomes(db)[0] == ("attempted", 1, None, None)
+
+    reopened = SecurityDB(tmp_path)
+    assert reopened.load_checkpoint() == checkpoint
+    stop = Event()
+    stop.set()
+    untouched = Mock()
+    run_delivery(reopened.notifications, untouched, stop, clock=clock)
+    untouched.assert_not_called()
+    assert outcomes(reopened)[0] == ("attempted", 1, None, None)
+    stop.clear()
+
+    def accept_and_stop(_payload):
+        stop.set()
+        return TransportResult.ACCEPTED
+
+    resumed = Mock(side_effect=accept_and_stop)
+    run_delivery(reopened.notifications, resumed, stop, clock=clock)
+    resumed.assert_called_once()
+    assert resumed.call_args.args[0].notification_id == 2
+    assert outcomes(reopened) == [
+        ("uncertain", 1, "interrupted_attempt", None), ("provider_accepted", 1, None, None)
+    ]
+    assert query(reopened, "SELECT COUNT(*) FROM alerts") == [(2,)]
 
 
 @pytest.mark.parametrize("limit", ["MAX_PENDING", "MAX_RECORDS"])

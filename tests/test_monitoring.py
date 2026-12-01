@@ -133,12 +133,17 @@ def test_threshold_through_entry_point(
     ]
 
 
-@pytest.mark.parametrize(("setting", "expected"), [(None, 0), ("disabled", 0), ("queue", 1)])
+@pytest.mark.parametrize(
+    ("setting", "response_mode", "expected"),
+    [(None, None, 0), ("disabled", None, 0), ("queue", None, 1), ("queue", "simulate", 1)],
+)
 def test_notification_modes_through_entry_point(
-    setting, expected, isolated_monitor, monkeypatch, capsys
+    setting, response_mode, expected, isolated_monitor, monkeypatch, capsys
 ):
     if setting is not None:
         monkeypatch.setenv("NOTIFICATION_MODE", setting)
+    if response_mode is not None:
+        monkeypatch.setenv("RESPONSE_MODE", response_mode)
     append_at_first_poll(monkeypatch, isolated_monitor, [FIRST_EVENT, SECOND_EVENT, FIRST_EVENT])
     assert run_entry_point() == 0
     with closing(sqlite3.connect(DATABASE)) as connection:

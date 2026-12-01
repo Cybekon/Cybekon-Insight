@@ -351,8 +351,11 @@ An intent is eligible when the count for a canonical source address and rule
 family equals the threshold in the five-minute ingestion window. Counts
 above the threshold do not create new intents. Each rule family can queue
 one intent per five minutes across all addresses, including after restart.
-This intentionally suppresses some eligible events during bursts. All modes
-retain the original detection and response behavior.
+This limits bursts, but separate sources in the same family can suppress
+one another's eligible intents. Local observations and threshold output
+continue without labeling suppression. The queue keeps no per-event
+suppression record. All modes retain the original detection and response
+behavior.
 
 The transport payload contains a local notification ID, rule family,
 observation count, window duration, and UTC ingestion timestamp. It omits
@@ -371,27 +374,61 @@ policy. The cap is 256 nonterminal intents and 8,192 records in total.
 Reaching either cap skips new eligible intents with a local degradation
 diagnostic and preserves existing records.
 
-Queue-only operation records pending intents. The separate delivery
-component, exercised with fake transports, claims at most one due intent per
-call and records it as attempted before invoking the transport outside the
-SQLite transaction. An acknowledged result from the transport records
-provider acceptance. Human receipt and reading remain unverified. Known
-retryable failures are retried after 30 seconds and then two minutes, with
-three attempts at most. Permanent and uncertain outcomes are terminal.
-On dispatcher recovery after an interrupted attempt, the result becomes
-uncertain and is skipped for automatic retries. Earlier pending work and retry
-schedules survive restart. This provides no exactly-once external delivery
-guarantee.
-
 Pending and retryable work expires after 24 hours. Terminal records are kept
 for seven days from the outcome. Local maintenance runs about once a minute
 and explicitly marks up to 100 stale intents as expired and removes up to
 100 old terminal records per check. Bounds apply to rows. SQLite can retain
 freed pages for reuse.
 
-Provider activation, Telegram acknowledgement validation and network timeout
-and rate-limit handling remain future work. Any live integration needs a
-delivery lifecycle isolated from monitor latency and shutdown.
+### Telegram transport and isolated delivery
+
+The adapter and delivery loop are verified with mocked HTTPS and fake
+transports. The CLI remains queue-only and does not start the delivery
+loop, use Telegram credentials, or send messages. Future activation
+requires separate approval, a single supervised delivery owner per state
+database, and verification of operational time limits and shutdown.
+
+The transport accepts an explicitly supplied bot token and numeric chat
+ID. The token must contain a decimal bot ID, a colon, and a bounded
+URL-safe suffix. Use a nonzero signed decimal chat ID within Telegram's
+52-bit range. Incomplete or invalid input fails before opening HTTPS.
+The bot token is used only in the request path and the chat ID is used
+only for routing and acknowledgement checks. SQLite and diagnostics keep
+neither value. Avoid putting credentials in source files or deployment logs.
+
+The adapter uses standard-library HTTPS to `api.telegram.org:443` with
+certificate and hostname verification, five-second connection and socket
+operation timeouts, and a 16 KiB response body limit. It does not follow
+redirects or emit wire diagnostics. It sends a plain-text alert with only
+the fields listed above. HTTP 200 counts as provider acceptance only when
+the JSON reports `ok: true` and contains a positive message ID, a positive
+message timestamp, and the expected numeric chat ID. The queue stores the
+outcome and fixed failure category without keeping the response or remote
+message ID. Human receipt and reading remain unverified.
+
+DNS and connection failures before submission can be retried. TLS
+failures, authentication and authorization failures, redirects, and
+explicit non-retryable rejections are permanent. Interrupted writes,
+read timeouts, ambiguous server errors, and malformed acknowledgements
+are uncertain and are never automatically resent. HTTP 429 or an explicit
+API rate-limit response can be retried. The schedule uses the later of
+the local backoff and any valid provider interval for that intent, up to
+15 minutes. A valid longer wait ends the intent without retrying early.
+Missing or invalid intervals use the local backoff. The three-attempt
+limit and 24-hour expiry still apply. Provider-wide throttling remains
+part of activation planning.
+
+The delivery loop claims at most one due intent per poll and waits one
+second between polls. The claim commits before the transport call, which
+runs outside a SQLite transaction. A stop request wakes an idle loop and
+lets an in-flight call finish. An outcome storage error stops the loop.
+On restart after the prior owner exits, any unfinished attempt becomes
+uncertain and is skipped, including when the provider may have accepted
+a request before the outcome was committed. Other pending work survives.
+There is no exactly-once delivery guarantee. Socket timeouts bound
+inactivity and cannot guarantee a wall-clock deadline for DNS or a
+slowly progressing response. Future supervision must enforce an outer
+deadline without tying monitor shutdown to delivery.
 
 ## Current limitations
 
