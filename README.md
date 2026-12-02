@@ -407,6 +407,60 @@ commit, the monitor follows its existing storage failure and restart
 behavior. Console output does not claim a committed simulation when
 evidence storage fails.
 
+### Mock response lifecycle
+
+The standalone `MockResponseLifecycle` and `MockExecutor` exercise an
+in-memory ownership and recovery contract in tests. The monitor continues
+to use the simulation workflow above. There is no live mode and no real
+firewall effect from any mock result.
+
+A mock request has a stable action ID, local decision reference,
+canonical target, action kind, policy version, issue time and expiry.
+An eligible simulation decision must match the target. An independently
+provisioned test permit must match the full request and mock ownership
+scope. The executor rechecks authorization, protected ranges and
+freshness at application. Requests are eligible for less than 60 seconds
+after issue and have a fixed lifetime of 1 to 300 seconds from issue.
+An expired, mismatched or missing permit withholds the request.
+
+The mock journal records pending application or removal before the
+executor changes synthetic state. Readback checks owner, action ID,
+action kind, canonical address and UTC expiry exactly. A duplicate
+references the original action and preserves its deadline. A new action
+for the same target requires a fresh, independently permitted request
+issued after the earlier action became terminal. Conflicts, unexpected
+owned entries, and absent or ambiguous state require reconciliation.
+Unrelated entries stay intact.
+
+Acknowledgement is followed by exact readback. An unconfirmed write
+leaves the pending phase for explicit reconciliation without replay.
+If an exact entry remains after an unconfirmed removal, reconciliation
+records it as present before a subsequent explicit cleanup request.
+Expiry and rollback remove only a verified owned entry, and terminal
+outcomes require readback showing absence. Reported outcomes use the
+`mock_` prefix.
+
+Tests supply UTC and monotonic samples. A running coordinator uses both
+to detect a due expiry, and a reconstructed coordinator uses the
+journal's UTC metadata. New admissions pause while UTC is behind the
+last observed time. Cleanup happens when the harness requests it.
+These timers cannot establish expiry independently of a running process.
+
+The journal and executor each cap fixture state at 64 entries. Journal
+capacity or an unconfirmed initial journal write prevents a new
+application. Terminal records remain as duplicate guards for the life
+of the fixture. The mock journal survives coordinator reconstruction
+when the fixture retains it. SQLite stays at schema 5. Historical
+evidence expiry or saturation supplies no permit and has no access to
+unfinished mock recovery state.
+
+A future isolated Linux executor requires independent authorization
+and validation, dedicated product-owned state, bounded operations,
+exact readback, verified rollback, and kernel-managed expiry. It also
+requires committed intent before an effect, durable recovery and
+terminal history, and retention that preserves unfinished actions.
+The mock does not implement process-crash persistence or real execution.
+
 ## Legacy notification credentials
 
 Older versions could include a configured bot token in notification error

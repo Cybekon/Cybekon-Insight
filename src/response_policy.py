@@ -73,6 +73,21 @@ def parse_protected_networks(setting: str) -> tuple[IPv4Network | IPv6Network, .
     return tuple(networks)
 
 
+def is_protected_address(
+    address: IPv4Address | IPv6Address,
+    networks: tuple[IPv4Network | IPv6Network, ...],
+) -> bool:
+    """Evaluate protections for a canonical address."""
+    if (
+        address.is_loopback or address.is_unspecified or address.is_multicast
+        or address.is_link_local or address == _BROADCAST
+    ):
+        return True
+    # A configured IPv6 range can protect the mapped spelling of an IPv4 target.
+    mapped = IPv6Address(f"::ffff:{address}") if isinstance(address, IPv4Address) else address
+    return any(address in network or mapped in network for network in networks)
+
+
 @dataclass(frozen=True)
 class ResponsePolicy:
     mode: ResponseMode = ResponseMode.MONITOR
@@ -94,7 +109,7 @@ class ResponsePolicy:
             reason = DecisionReason.BELOW_THRESHOLD
         elif address is None:
             reason = DecisionReason.INVALID_ADDRESS
-        elif self._protected(ip_address(address)):
+        elif is_protected_address(ip_address(address), self.protected_networks):
             reason = DecisionReason.PROTECTED_ADDRESS
         elif self.mode is not ResponseMode.SIMULATE:
             reason = DecisionReason.MONITOR_ONLY
@@ -105,13 +120,3 @@ class ResponsePolicy:
         else:
             reason = DecisionReason.SIMULATION_ELIGIBLE
         return ResponseDecision(self.mode, attribution, reason, address)
-
-    def _protected(self, address: IPv4Address | IPv6Address) -> bool:
-        if (
-            address.is_loopback or address.is_unspecified or address.is_multicast
-            or address.is_link_local or address == _BROADCAST
-        ):
-            return True
-        # A configured IPv6 range can protect the mapped spelling of an IPv4 target.
-        mapped = IPv6Address(f"::ffff:{address}") if isinstance(address, IPv4Address) else address
-        return any(address in network or mapped in network for network in self.protected_networks)
