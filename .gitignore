@@ -48,6 +48,9 @@ dist/
 *.sqlite3
 *.delivery-owner.lock
 *.delivery-worker.lock
+mock-response.snapshot.json
+mock-response.snapshot.tmp
+mock-response.snapshot.lock
 
 # Operating system files
 .DS_Store

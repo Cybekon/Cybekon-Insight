@@ -70,6 +70,15 @@ class MockPermit:
     scope: str = MOCK_SCOPE
 
 
+def valid_mock_permit(permit: MockPermit, action: MockAction, admitted_at: datetime) -> bool:
+    return (
+        isinstance(permit, MockPermit) and permit.scope == MOCK_SCOPE and permit.action == action
+        and is_utc(admitted_at) and is_utc(permit.valid_until)
+        and action.issued_at <= admitted_at < permit.valid_until <= action.expires_at
+        and admitted_at - action.issued_at < MAX_MOCK_REQUEST_AGE
+    )
+
+
 @dataclass(frozen=True)
 class MockEntry:
     owner: str
@@ -119,25 +128,25 @@ class MockExecutor:
     def snapshot(self) -> tuple[MockEntry, ...]:
         return tuple(self._entries)
 
-    def refusal(self, action: MockAction, now: datetime) -> str | None:
+    def authorize(self, action: MockAction, now: datetime) -> tuple[MockPermit | None, str | None]:
+        """Return the exact fixture grant and a sanitized refusal when applicable."""
         try:
             action = canonical_mock_action(action)
         except ValueError:
-            return "invalid_action"
+            return None, "invalid_action"
         if not is_utc(now) or not (
             action.issued_at <= now < action.expires_at and now - action.issued_at < MAX_MOCK_REQUEST_AGE
         ):
-            return "stale_action"
+            return None, "stale_action"
         if is_protected_address(ip_address(action.target), self._protected_networks):
-            return "protected_target"
+            return None, "protected_target"
         permit = self._permits.get(action.action_id)
-        if (
-            permit is None or permit.scope != MOCK_SCOPE or permit.action != action
-            or not is_utc(permit.valid_until)
-            or not now < permit.valid_until <= action.expires_at
-        ):
-            return "mock_permission_missing"
-        return None
+        if permit is None or not valid_mock_permit(permit, action, now):
+            return None, "mock_permission_missing"
+        return permit, None
+
+    def refusal(self, action: MockAction, now: datetime) -> str | None:
+        return self.authorize(action, now)[1]
 
     def inspect(self, action: MockAction) -> MockMatch:
         expected = MockEntry.expected(canonical_mock_action(action))

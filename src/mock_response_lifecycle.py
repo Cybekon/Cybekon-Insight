@@ -4,8 +4,8 @@ from enum import Enum
 from math import isfinite
 
 from src.mock_response_executor import (
-    MAX_MOCK_RECORDS, MOCK_SCOPE, MockAction, MockEntry, MockExecutor, MockMatch,
-    canonical_mock_action, is_utc,
+    MAX_MOCK_RECORDS, MOCK_SCOPE, MockAction, MockEntry, MockExecutor, MockMatch, MockPermit,
+    canonical_mock_action, is_utc, valid_mock_permit,
 )
 from src.response_policy import Attribution, ResponseDecision
 
@@ -28,6 +28,7 @@ _TRANSITIONS = {
     MockStatus.APPLIED: frozenset({MockStatus.REMOVAL_PENDING}),
     MockStatus.REMOVAL_PENDING: frozenset({MockStatus.APPLIED, MockStatus.EXPIRED, MockStatus.ROLLED_BACK}),
 }
+_RECORD_STATUSES = frozenset(_TRANSITIONS) | _TERMINAL
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,8 @@ class MockRecord:
     status: MockStatus
     updated_at: datetime
     removal_outcome: MockStatus | None = None
+    permit: MockPermit | None = None
+    admitted_at: datetime | None = None
 
     @property
     def terminal(self) -> bool:
@@ -60,6 +63,31 @@ class MockResult:
     status: MockStatus
     action_id: str | None = None
     reason: str | None = None
+
+
+_JOURNAL_UNAVAILABLE = MockResult(MockStatus.EVIDENCE_DEGRADED, reason="journal_unavailable")
+
+
+def validate_mock_record(record: MockRecord) -> None:
+    if (
+        type(record.status) is not MockStatus or record.status not in _RECORD_STATUSES
+        or not is_utc(record.updated_at) or canonical_mock_action(record.action) != record.action
+        or record.updated_at < record.action.issued_at
+        or (record.permit is None) != (record.admitted_at is None)
+    ):
+        raise ValueError("Invalid mock lifecycle record.")
+    if record.permit is not None and (
+        record.admitted_at is None
+        or not valid_mock_permit(record.permit, record.action, record.admitted_at)
+        or record.admitted_at > record.updated_at
+        or (record.status is MockStatus.APPLY_PENDING and record.admitted_at != record.updated_at)
+    ):
+        raise ValueError("Invalid consumed mock permit.")
+    if record.status is MockStatus.REMOVAL_PENDING:
+        if record.removal_outcome is not MockStatus.EXPIRED and record.removal_outcome is not MockStatus.ROLLED_BACK:
+            raise ValueError("Invalid mock lifecycle transition.")
+    elif record.removal_outcome is not None:
+        raise ValueError("Invalid mock lifecycle transition.")
 
 
 class MockJournal:
@@ -74,13 +102,12 @@ class MockJournal:
     def snapshot(self) -> tuple[MockRecord, ...]:
         return tuple(self._records.values())
 
+    @property
+    def degraded(self) -> bool:
+        return False
+
     def save(self, record: MockRecord) -> None:
-        if (
-            type(record.status) is not MockStatus or not is_utc(record.updated_at)
-            or canonical_mock_action(record.action) != record.action
-            or record.updated_at < record.action.issued_at
-        ):
-            raise ValueError("Invalid mock lifecycle record.")
+        validate_mock_record(record)
         previous = self.get(record.action.action_id)
         if previous is None:
             allowed = record.status is MockStatus.APPLY_PENDING
@@ -89,20 +116,18 @@ class MockJournal:
         else:
             allowed = (
                 record.action == previous.action
+                and record.permit == previous.permit
+                and record.admitted_at == previous.admitted_at
                 and record.status in _TRANSITIONS.get(previous.status, ())
                 and record.updated_at >= previous.updated_at
             )
-        if record.status is MockStatus.REMOVAL_PENDING:
-            allowed = allowed and (
-                record.removal_outcome is MockStatus.EXPIRED or record.removal_outcome is MockStatus.ROLLED_BACK
-            )
-        elif record.status in (MockStatus.EXPIRED, MockStatus.ROLLED_BACK):
+        if record.status in (MockStatus.EXPIRED, MockStatus.ROLLED_BACK):
             allowed = allowed and previous is not None and record.status is previous.removal_outcome
-        if (
-            not allowed
-            or (record.status is not MockStatus.REMOVAL_PENDING and record.removal_outcome is not None)
-        ):
+        if not allowed:
             raise ValueError("Invalid mock lifecycle transition.")
+        self._commit(record)
+
+    def _commit(self, record: MockRecord) -> None:
         self._records[record.action.action_id] = record
 
 
@@ -171,7 +196,7 @@ class MockResponseLifecycle:
         return MockResult(record.status, action_id)
 
     def _finish(self, record: MockRecord, status: MockStatus, reason: str | None = None) -> MockResult:
-        result = self._save(MockRecord(record.action, status, self._latest_utc))
+        result = self._save(replace(record, status=status, updated_at=self._latest_utc, removal_outcome=None))
         return replace(result, reason=reason) if result.status is status else result
 
     def _existing(self, record: MockRecord, reason: str | None = None) -> MockResult:
@@ -185,6 +210,8 @@ class MockResponseLifecycle:
         return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
 
     def submit(self, proposed: MockAction, decision: ResponseDecision, at: MockTime) -> MockResult:
+        if self._journal.degraded:
+            return _JOURNAL_UNAVAILABLE
         fresh_clock = self._note_time(at)
         try:
             action = canonical_mock_action(proposed)
@@ -198,8 +225,8 @@ class MockResponseLifecycle:
             or decision.attribution is not Attribution.OPERATOR_ATTESTED or decision.address != action.target
         ):
             return MockResult(MockStatus.WITHHELD, action_id, "policy_ineligible")
-        refusal = self._executor.refusal(action, at.utc)
-        if refusal is not None:
+        permit, refusal = self._executor.authorize(action, at.utc)
+        if permit is None:
             return MockResult(MockStatus.WITHHELD, action_id, refusal)
 
         previous = self._journal.get(action_id)
@@ -225,7 +252,7 @@ class MockResponseLifecycle:
         if len(records) >= MAX_MOCK_RECORDS:
             return MockResult(MockStatus.EVIDENCE_DEGRADED, action_id, "mock_journal_capacity")
 
-        pending = MockRecord(action, MockStatus.APPLY_PENDING, at.utc)
+        pending = MockRecord(action, MockStatus.APPLY_PENDING, at.utc, permit=permit, admitted_at=at.utc)
         result = self._save(pending)
         if result.status is not MockStatus.APPLY_PENDING:
             return result
@@ -242,6 +269,8 @@ class MockResponseLifecycle:
         return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "mock_apply_unconfirmed")
 
     def reconcile(self, action_id: str, at: MockTime) -> MockResult:
+        if self._journal.degraded:
+            return _JOURNAL_UNAVAILABLE
         self._note_time(at)
         record = self._journal.get(action_id)
         if record is None:
@@ -285,6 +314,8 @@ class MockResponseLifecycle:
         return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "mock_removal_unconfirmed")
 
     def rollback(self, action_id: str, at: MockTime) -> MockResult:
+        if self._journal.degraded:
+            return _JOURNAL_UNAVAILABLE
         self._note_time(at)
         record = self._journal.get(action_id)
         if record is None:
@@ -294,6 +325,8 @@ class MockResponseLifecycle:
         return self._existing(record)
 
     def expire_due(self, at: MockTime) -> tuple[MockResult, ...]:
+        if self._journal.degraded:
+            return (_JOURNAL_UNAVAILABLE,)
         self._note_time(at)
         results = []
         for record in self._journal.snapshot():

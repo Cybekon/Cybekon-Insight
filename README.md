@@ -409,8 +409,8 @@ evidence storage fails.
 
 ### Mock response lifecycle
 
-The standalone `MockResponseLifecycle` and `MockExecutor` exercise an
-in-memory ownership and recovery contract in tests. The monitor continues
+The standalone `MockResponseLifecycle` and `MockExecutor` exercise a
+scoped ownership and recovery contract with synthetic state. The monitor continues
 to use the simulation workflow above. There is no live mode and no real
 firewall effect from any mock result.
 
@@ -440,26 +440,57 @@ Expiry and rollback remove only a verified owned entry, and terminal
 outcomes require readback showing absence. Reported outcomes use the
 `mock_` prefix.
 
-Tests supply UTC and monotonic samples. A running coordinator uses both
-to detect a due expiry, and a reconstructed coordinator uses the
-journal's UTC metadata. New admissions pause while UTC is behind the
-last observed time. Cleanup happens when the harness requests it.
-These timers cannot establish expiry independently of a running process.
+#### Durable mock journal
 
-The journal and executor each cap fixture state at 64 entries. Journal
-capacity or an unconfirmed initial journal write prevents a new
-application. Terminal records remain as duplicate guards for the life
-of the fixture. The mock journal survives coordinator reconstruction
-when the fixture retains it. SQLite stays at schema 5. Historical
-evidence expiry or saturation supplies no permit and has no access to
-unfinished mock recovery state.
+The standalone `open_mock_journal` context is for synthetic workflows.
+It takes a private local directory and an expected generation. Explicit
+initialization creates a snapshot only in unused state. Reopen validates
+the version, generation, checksum, record bounds and lifecycle fields.
+The version 1 snapshot is limited to 128 KiB and 64 total records.
+It stores the exact action and deadline, consumed permit scope and
+validity, admission time and the current pending or verified mock phase.
+The checksum detects accidental damage. Protect the directory from
+other writers and keep its lock file stable. On POSIX, the directory
+and snapshot must be owned and private to the calling account. On
+Windows, directory access depends on its existing ACL.
+
+The journal holds one OS writer lock for its lifetime. Each change
+writes and synchronizes a temporary sibling before atomic replacement.
+On Linux it also synchronizes the directory. On Windows the implementation
+synchronizes the file and uses replacement without a directory flush.
+Tests exercise process termination and reopen on local Windows and
+WSL2 filesystems. Storage and power-loss guarantees depend on the target
+filesystem and hardware and require separate deployment validation.
+
+Pending apply and permit consumption commit together before the fake
+mutation. Pending removal uses the same write order. An unconfirmed write
+disables the open journal for further lifecycle work. Reopen recovers the
+validated primary image, then exact readback resolves pending outcomes.
+The fake inventory must be supplied separately. Pending actions are never
+replayed, and missing state is never recreated from the journal.
+Preserve corrupted or ambiguous files for investigation. A leftover
+temporary file is preserved and blocks writes, even when the primary
+snapshot is readable. There is no automatic reset or promotion.
+
+Tests supply UTC and monotonic samples. A running coordinator uses both to
+detect a due expiry. Reopen keeps the original UTC deadline and computes
+the remaining budget using supplied UTC and recorded transition time.
+New admissions pause while UTC is behind recorded or observed time.
+Cleanup happens when the harness requests it. Cross-process monotonic
+continuity and kernel-managed expiry are outside this mock's guarantees.
+
+The snapshot retains all records, including terminal records and consumed
+permits, for the supplied generation. Capacity pauses new admissions
+without deleting unfinished recovery information or releasing replay
+guards. SQLite remains at schema 5. Historical response evidence and its
+retention are independent of the mock journal.
 
 A future isolated Linux executor requires independent authorization
 and validation, dedicated product-owned state, bounded operations,
 exact readback, verified rollback, and kernel-managed expiry. It also
-requires committed intent before an effect, durable recovery and
-terminal history, and retention that preserves unfinished actions.
-The mock does not implement process-crash persistence or real execution.
+requires role-scoped IPC, verified service identity, and tested
+recovery across host restart and power loss. Actual firewall enforcement
+remains unavailable.
 
 ## Legacy notification credentials
 
