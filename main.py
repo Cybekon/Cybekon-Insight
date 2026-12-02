@@ -4,18 +4,18 @@ import sqlite3
 import sys
 from collections.abc import Callable
 from contextlib import closing
-from functools import partial
 
 from dotenv import load_dotenv
 
-from src.blocker import simulate_block
 from src.checkpoints import CheckpointError
 from src.config import load_config
-from src.correlation import WINDOW_MINUTES, correlate
+from src.correlation import WINDOW_MINUTES, ingestion_window
 from src.database import SecurityDB
 from src.detector import DetectionEngine
 from src.log_files import LogSourceError
 from src.monitor import tail_file
+from src.response_evidence import EvidenceDisposition, SimulationOutcome
+from src.response_policy import DecisionReason
 from src.retention import RetentionMaintenance
 from src.sqlite_state import storage_diagnostic
 
@@ -33,6 +33,7 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
     log_path = config["log_path"]
     threshold = config["threshold"]
     response_mode = config["response_mode"]
+    response_policy = config["response_policy"]
     notification_mode = config["notification_mode"]
     notification_threshold = threshold if notification_mode == "queue" else None
 
@@ -50,9 +51,11 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
         db = SecurityDB()
         saved = db.load_checkpoint()
         maintenance = RetentionMaintenance(config["retention_days"], db.purge_expired)
+        response_degraded = None
 
         def maintain() -> None:
             maintenance.run_if_due()
+            db.response_maintenance.run_if_due()
             if db.notifications.maintain_if_due():
                 db.notifications.report_monitor_health(notification_mode)
 
@@ -70,30 +73,45 @@ def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
                     db.advance_checkpoint(record.progress)
                     continue
 
-                record_event = partial(
-                    db.record_and_count, progress=record.progress,
+                ingested_at, window_start = ingestion_window()
+                observation = db.record_observation(
+                    event, ingested_at, window_start, progress=record.progress,
                     notification_threshold=notification_threshold,
+                    response_threshold=threshold, response_policy=response_policy,
                 )
-                decision = correlate(event, threshold, record_event)
                 ip = event.ip
                 print(
                     f"[DETECTOR] Suspicious events for {ip}: "
-                    f"{decision.count}/{decision.threshold} ({event.family})"
+                    f"{observation.count}/{threshold} ({event.family})"
                 )
 
-                if not decision.reached:
+                response = observation.response
+                if response is None:
                     continue
 
                 print(
                     f"[ALERT] Suspicious activity threshold reached for {ip}. "
                     f"Rule family: {event.family}."
                 )
-                if response_mode == "monitor":
+                if response.disposition is EvidenceDisposition.REPEAT:
+                    continue
+                if response.decision is None:
+                    if response.disposition is not response_degraded:
+                        print(f"[RESPONSE] Degraded: local decision evidence unavailable "
+                              f"({response.disposition.value}).")
+                        response_degraded = response.disposition
+                    continue
+
+                response_degraded = None
+                if response.outcome is SimulationOutcome.SIMULATED:
+                    print(f"[RESPONSE] Simulated block for {response.decision.address}. "
+                          "No firewall rule was applied.")
+                elif response.outcome is SimulationOutcome.FAILED:
+                    print("[RESPONSE] Simulation unsuccessful (simulation_failed).")
+                elif response.decision.reason is DecisionReason.MONITOR_ONLY:
                     print("[RESPONSE] Monitoring only. Firewall action skipped.")
-                elif simulate_block(ip) == "simulated":
-                    print(f"[RESPONSE] Simulated block for {ip}. No firewall rule was applied.")
                 else:
-                    print(f"[RESPONSE] Simulation unsuccessful for {ip}. Invalid IP address.")
+                    print(f"[RESPONSE] Withheld ({response.decision.reason.value}).")
     except KeyboardInterrupt:
         print("\nMonitoring stopped by user.")
         return 0

@@ -1,17 +1,23 @@
 import os
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 
 from src.checkpoints import Checkpoint, CheckpointError, Progress
+from src.correlation import ThresholdDecision
 from src.events import DetectionEvent
 from src.notification_store import NotificationStore, enqueue, prepare_notification_schema
 from src.notifications import EnqueueOutcome, should_queue
 from src.provider_control import prepare_provider_schema
+from src.response_evidence import (
+    EvidenceDisposition, ResponseEvidenceMaintenance, ResponseResult, prepare_response_schema, record_response,
+)
+from src.response_policy import ResponsePolicy
 from src.retention import RETENTION_BATCH_SIZE
 from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _CORRELATION_COLUMNS = ("rule_family", "log_source", "event_time")
 _ALERT_COLUMNS = {
     "id": ("INTEGER", 1),
@@ -90,7 +96,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str,
 
 def _upgrade_schema(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+    if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
         raise StorageSchemaError(f"Unsupported SQLite schema version {version}.")
     tables = {
         row[0] for row in connection.execute(
@@ -132,6 +138,7 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
         prepare_provider_schema(connection, create=False, upgrade=True)
     else:
         prepare_provider_schema(connection, create=version < 3)
+    prepare_response_schema(connection, create=version < 5)
     if version < SCHEMA_VERSION:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -175,6 +182,12 @@ def _upgrade_legacy_observations(
     """)
 
 
+@dataclass(frozen=True)
+class RecordedObservation:
+    count: int
+    response: ResponseResult | None
+
+
 class SecurityDB:
     def __init__(
         self, db_folder: str | os.PathLike[str] = "db", db_name: str = "security_events.db"
@@ -184,6 +197,7 @@ class SecurityDB:
         self.db_path = str(path)
         self._uri = path.as_uri() + "?mode=rw"
         self.notifications = NotificationStore(path)
+        self.response_maintenance = ResponseEvidenceMaintenance(self._uri)
         self._notification_degraded: EnqueueOutcome | None = None
         self.setup_db()
 
@@ -236,13 +250,31 @@ class SecurityDB:
         progress: Progress | None = None,
         notification_threshold: int | None = None,
     ) -> int:
-        """Commit the observation, eligible intent and log progress together."""
+        return self.record_observation(
+            event, ingested_at, window_start, progress=progress,
+            notification_threshold=notification_threshold,
+        ).count
+
+    def record_observation(
+        self,
+        event: DetectionEvent,
+        ingested_at: datetime,
+        window_start: datetime,
+        *,
+        progress: Progress | None = None,
+        notification_threshold: int | None = None,
+        response_threshold: int | None = None,
+        response_policy: ResponsePolicy | None = None,
+    ) -> RecordedObservation:
+        """Commit the observation, optional evidence and intents, and log progress together."""
+        if (response_threshold is None) != (response_policy is None):
+            raise ValueError("Response evidence requires a threshold and policy.")
         upper = utc_text(ingested_at)
         lower = utc_text(window_start)
         occurred = utc_text(event.occurred_at) if event.occurred_at is not None else None
         family = event.family
 
-        def record(connection: sqlite3.Connection) -> tuple[int, EnqueueOutcome]:
+        def record(connection: sqlite3.Connection) -> tuple[RecordedObservation, EnqueueOutcome]:
             cursor = connection.execute(
                 """
                 INSERT INTO alerts (
@@ -273,9 +305,19 @@ class SecurityDB:
                 connection.execute("RELEASE enqueue_notification")
             if progress is not None:
                 self._advance(connection, progress)
-            return count, disposition
+            response = None
+            if response_threshold is not None and response_policy is not None:
+                threshold = ThresholdDecision(count, response_threshold)
+                if threshold.reached:
+                    response = self._record_response(
+                        connection, event, cursor.lastrowid, threshold, response_policy,
+                        ingested_at, window_start,
+                    )
+            return RecordedObservation(count, response), disposition
 
-        count, disposition = run_sqlite(self._uri, "observation and checkpoint commit", record, write=True)
+        observation, disposition = run_sqlite(
+            self._uri, "observation and checkpoint commit", record, write=True,
+        )
         self.notifications.note_admission(disposition)
         if disposition == EnqueueOutcome.QUEUED:
             self._notification_degraded = None
@@ -284,4 +326,27 @@ class SecurityDB:
                 reason = "queue capacity reached" if disposition == EnqueueOutcome.CAPACITY else "local queue write failed"
                 print(f"[NOTIFICATION] Degraded: {reason}. Eligible intents can be skipped.")
             self._notification_degraded = disposition
-        return count
+        return observation
+
+    @staticmethod
+    def _record_response(
+        connection: sqlite3.Connection,
+        event: DetectionEvent,
+        observation_id: int,
+        threshold: ThresholdDecision,
+        policy: ResponsePolicy,
+        ingested_at: datetime,
+        window_start: datetime,
+    ) -> ResponseResult:
+        connection.execute("SAVEPOINT record_response")
+        try:
+            response = record_response(
+                connection, event, observation_id, threshold, policy, ingested_at, window_start,
+            )
+        except sqlite3.Error:
+            if not connection.in_transaction:
+                raise
+            connection.execute("ROLLBACK TO record_response")
+            response = ResponseResult(EvidenceDisposition.STORAGE_FAILURE)
+        connection.execute("RELEASE record_response")
+        return response

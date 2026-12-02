@@ -1,6 +1,7 @@
 import os
 import re
 
+from src.response_policy import ResponseMode, ResponsePolicy, parse_protected_networks
 from src.retention import DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS
 
 
@@ -26,8 +27,18 @@ def load_config():
             "THRESHOLD must be greater than zero."
         )
 
-    if response_mode not in ("monitor", "simulate"):
-        raise ValueError("RESPONSE_MODE must be monitor or simulate.")
+    try:
+        mode = ResponseMode(response_mode)
+    except ValueError:
+        raise ValueError("RESPONSE_MODE must be monitor or simulate.") from None
+    local_ssh_attested = os.getenv("RESPONSE_SIMULATE_LOCAL_SSH", "0").strip()
+    if local_ssh_attested not in ("0", "1"):
+        raise ValueError("RESPONSE_SIMULATE_LOCAL_SSH must be 0 or 1.")
+    response_policy = ResponsePolicy(
+        mode=mode,
+        protected_networks=parse_protected_networks(os.getenv("RESPONSE_PROTECTED_NETWORKS", "")),
+        local_ssh_attested=local_ssh_attested == "1",
+    )
 
     if not re.fullmatch(r"[0-9]{1,3}", retention_raw) or not 1 <= int(retention_raw) <= MAX_RETENTION_DAYS:
         raise ValueError(f"EVENT_RETENTION_DAYS must be a whole number from 1 to {MAX_RETENTION_DAYS}.")
@@ -39,6 +50,7 @@ def load_config():
         "log_path": log_path,
         "threshold": threshold,
         "response_mode": response_mode,
+        "response_policy": response_policy,
         "retention_days": int(retention_raw),
         "notification_mode": notification_mode,
     }

@@ -17,8 +17,9 @@ from unittest.mock import Mock
 import dotenv
 import pytest
 
-from src import blocker, correlation, monitor, retention
+from src import blocker, correlation, database, monitor, retention
 from src.database import SecurityDB
+from src.response_policy import ResponsePolicy
 
 
 ENTRY_POINT = Path(__file__).resolve().parents[1] / "main.py"
@@ -35,6 +36,8 @@ def isolated_monitor(tmp_path, monkeypatch):
     monkeypatch.setenv("LOG_FILE_PATH", str(log_path))
     monkeypatch.setenv("THRESHOLD", "2")
     monkeypatch.delenv("RESPONSE_MODE", raising=False)
+    monkeypatch.delenv("RESPONSE_SIMULATE_LOCAL_SSH", raising=False)
+    monkeypatch.delenv("RESPONSE_PROTECTED_NETWORKS", raising=False)
     monkeypatch.delenv("EVENT_RETENTION_DAYS", raising=False)
     monkeypatch.delenv("NOTIFICATION_MODE", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN", "synthetic-telegram-marker")
@@ -51,6 +54,9 @@ def isolated_monitor(tmp_path, monkeypatch):
     network = Mock(side_effect=AssertionError("DNS and socket connections are forbidden"))
     monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
     monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(os, "system", spawn)
+    if hasattr(os, "posix_spawn"):
+        monkeypatch.setattr(os, "posix_spawn", spawn)
     monkeypatch.setattr(BaseProcess, "start", start_worker)
     monkeypatch.setattr(HTTPConnection, "request", request)
     monkeypatch.setattr(HTTPSConnection, "request", https_request)
@@ -114,6 +120,8 @@ def test_threshold_through_entry_point(
 ):
     if setting is not None:
         monkeypatch.setenv("RESPONSE_MODE", setting)
+    if setting == "simulate":
+        monkeypatch.setenv("RESPONSE_SIMULATE_LOCAL_SSH", "1")
     isolated_monitor.write_text(FIRST_EVENT + "\n", encoding="utf-8")
     append_at_first_poll(
         monkeypatch, isolated_monitor, [FIRST_EVENT, "Session opened", SECOND_EVENT]
@@ -135,6 +143,12 @@ def test_threshold_through_entry_point(
         ("ssh_failed_password", "192.0.2.10", FIRST_EVENT),
         ("invalid_user", "192.0.2.10", SECOND_EVENT),
     ]
+    with closing(sqlite3.connect(DATABASE)) as connection:
+        evidence = connection.execute(
+            "SELECT observation_id, mode, reason, outcome, authorization FROM response_decisions"
+        ).fetchall()
+    expected = ("simulation_eligible", "simulated") if setting == "simulate" else ("monitor_only", "not_run")
+    assert evidence == [(2, active_mode, *expected, "execution_unavailable")]
 
 
 @pytest.mark.parametrize(
@@ -189,10 +203,25 @@ def test_invalid_mode_stops_before_monitoring(
     tail_file.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("name", "setting"),
+    [("RESPONSE_SIMULATE_LOCAL_SSH", "synthetic-invalid-flag"),
+     ("RESPONSE_PROTECTED_NETWORKS", "synthetic-private-name")],
+)
+def test_invalid_response_settings_fail_before_opening_state(name, setting, isolated_monitor, monkeypatch, capsys):
+    monkeypatch.setenv(name, setting)
+    assert run_entry_point() == 2
+    assert not DATABASE.exists()
+    report = capsys.readouterr().out
+    assert f"[CONFIG ERROR] {name}" in report
+    assert setting not in report
+
+
 def test_invalid_source_is_discarded_before_recording_or_simulation(
     isolated_monitor, monkeypatch, capsys
 ):
     monkeypatch.setenv("RESPONSE_MODE", "simulate")
+    monkeypatch.setenv("RESPONSE_SIMULATE_LOCAL_SSH", "1")
     monkeypatch.setenv("THRESHOLD", "1")
     event = "Failed password for alice from 999.0.2.10 port 2200 ssh2"
     simulation = Mock(side_effect=AssertionError("An invalid source reached simulation"))
@@ -220,6 +249,7 @@ def test_equivalent_sources_share_only_their_rule_family_threshold(
     ssh_source, other_form, canonical, isolated_monitor, monkeypatch, capsys
 ):
     monkeypatch.setenv("RESPONSE_MODE", "simulate")
+    monkeypatch.setenv("RESPONSE_SIMULATE_LOCAL_SSH", "1")
     ssh = f"Oct  2 10:11:12 host sshd[42]: Invalid user bob from {ssh_source} port 2201"
     web_start = f'{other_form} - - [02/Oct/2026:10:11:12 +0000]'
     benign = f'{web_start} "GET /index HTTP/1.1" 200 42 "-" "UNION SELECT"'
@@ -241,6 +271,86 @@ def test_equivalent_sources_share_only_their_rule_family_threshold(
         ("directory_traversal", canonical, suspicious),
         ("ssh_failed_password", canonical, related),
     ]
+
+
+@pytest.mark.parametrize(
+    ("attested", "protected", "web", "reason"),
+    [(False, "", False, "attribution_unverified"),
+     (True, "192.0.2.0/24", False, "protected_address"),
+     (True, "", True, "attribution_ambiguous")],
+)
+def test_response_withholding_does_not_prevent_notifications(
+    attested, protected, web, reason, isolated_monitor, monkeypatch, capsys,
+):
+    monkeypatch.setenv("RESPONSE_MODE", "simulate")
+    monkeypatch.setenv("RESPONSE_SIMULATE_LOCAL_SSH", str(int(attested)))
+    monkeypatch.setenv("RESPONSE_PROTECTED_NETWORKS", protected)
+    monkeypatch.setenv("THRESHOLD", "1")
+    monkeypatch.setenv("NOTIFICATION_MODE", "queue")
+    simulator = Mock(side_effect=AssertionError("Withheld response reached simulator"))
+    monkeypatch.setattr(blocker, "simulate_block", simulator)
+    record = (
+        '192.0.2.10 - - [02/Oct/2026:10:11:12 +0000] "GET /a/../b HTTP/1.1" '
+        '404 0 "-" "X-Forwarded-For: 198.51.100.7"'
+    ) if web else FIRST_EVENT
+    append_at_first_poll(monkeypatch, isolated_monitor, [record, record, "benign fixture"])
+
+    assert run_entry_point() == 0
+    simulator.assert_not_called()
+    report = capsys.readouterr().out
+    assert report.count(f"Withheld ({reason})") == 1
+    assert report.count("Suspicious activity threshold reached") == 2
+    assert "Simulated block" not in report and "198.51.100.7" not in report
+    with closing(sqlite3.connect(DATABASE)) as connection:
+        assert connection.execute(
+            "SELECT observation_id, source_address, reason, decision, outcome FROM response_decisions"
+        ).fetchall() == [(1, "192.0.2.10", reason, "withheld", "not_run")]
+        assert connection.execute("SELECT state FROM notification_intents").fetchall() == [("pending",)]
+        assert connection.execute("SELECT COUNT(*) FROM alerts").fetchone() == (2,)
+        assert connection.execute("SELECT byte_offset FROM log_checkpoint").fetchone() == (
+            isolated_monitor.stat().st_size,
+        )
+
+
+@pytest.mark.parametrize("failure", ["storage_failure", "policy_failure", "simulation_failed"])
+def test_response_failure_preserves_monitor_progress_and_hides_internal_details(
+    failure, isolated_monitor, monkeypatch, capsys,
+):
+    monkeypatch.setenv("RESPONSE_MODE", "simulate")
+    monkeypatch.setenv("RESPONSE_SIMULATE_LOCAL_SSH", "1")
+    monkeypatch.setenv("NOTIFICATION_MODE", "queue")
+    simulator = Mock(return_value="simulated")
+    private_marker = "synthetic private diagnostic"
+    if failure == "policy_failure":
+        monkeypatch.setattr(ResponsePolicy, "evaluate", Mock(side_effect=RuntimeError(private_marker)))
+    elif failure == "simulation_failed":
+        simulator.side_effect = RuntimeError(private_marker)
+    else:
+        real_record = database.record_response
+
+        def fail_after_insert(*args):
+            real_record(*args)
+            raise sqlite3.IntegrityError(private_marker)
+
+        monkeypatch.setattr(database, "record_response", fail_after_insert)
+    monkeypatch.setattr(blocker, "simulate_block", simulator)
+    append_at_first_poll(monkeypatch, isolated_monitor, [FIRST_EVENT, SECOND_EVENT, FIRST_EVENT, "benign fixture"])
+
+    assert run_entry_point() == 0
+    report = capsys.readouterr().out
+    assert report.count(f"({failure})") == 1
+    assert private_marker not in report
+    assert "Simulated block" not in report
+    if failure == "policy_failure":
+        simulator.assert_not_called()
+    with closing(sqlite3.connect(DATABASE)) as connection:
+        expected = [("simulation_failed",)] if failure == "simulation_failed" else []
+        assert connection.execute("SELECT outcome FROM response_decisions").fetchall() == expected
+        assert connection.execute("SELECT observation_id FROM notification_intents").fetchall() == [(2,)]
+        assert connection.execute("SELECT COUNT(*) FROM alerts").fetchone() == (3,)
+        assert connection.execute("SELECT byte_offset FROM log_checkpoint").fetchone() == (
+            isolated_monitor.stat().st_size,
+        )
 
 
 def test_tailer_waits_for_record_end_and_does_not_join_invalid_address_bytes(

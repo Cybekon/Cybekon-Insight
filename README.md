@@ -233,16 +233,15 @@ available for review and excluded from the new threshold because their
 correlation metadata is missing. New observations enter the threshold as
 they are recorded.
 
-Startup transactionally upgrades supported unversioned and version 1–3
-SQLite schemas to version 4. Version 4 preserves notification records,
-observations, their IDs, and the checkpoint. It adds hold identifiers,
-reasons, and one retained release record to provider state. A migrated
-hold whose original reason cannot be verified is labeled `legacy_unknown`.
-Supported older schemas also get the legacy observation indexes and
-notification table. An unsupported newer
-version or unrecognized schema stops startup with a diagnostic. Building
-the index on a large existing database can take time and available disk
-space.
+Startup transactionally upgrades supported unversioned and version 1–4
+SQLite schemas to version 5. The migration adds response decision
+evidence and preserves observations, their IDs, the checkpoint,
+notification records, and provider pauses, holds and release evidence.
+Older schemas also get the applicable observation indexes and provider
+control fields. A migrated hold whose original reason cannot be verified
+is labeled `legacy_unknown`. An unsupported newer version or unrecognized
+schema stops startup with a diagnostic. Building an index on a large
+existing database can take time and available disk space.
 
 SQLite also creates one versioned checkpoint row for the active log path.
 It stores file identity, generation, byte offset, the digest and a flag for
@@ -252,7 +251,8 @@ malformed checkpoint or unsupported checkpoint version stops monitoring
 with an error.
 
 For a suspicious record, SQLite computes correlation and commits the
-observation and checkpoint in one transaction. Benign records advance
+observation, checkpoint and any admitted queue or response evidence in
+one transaction. Benign records advance
 the checkpoint without creating an observation. A failed transaction
 leaves that record eligible for retry. Console reporting follows the commit,
 so an interruption can leave a stored observation without its console message.
@@ -328,14 +328,86 @@ workload.
 
 | `RESPONSE_MODE` | Behavior at the threshold |
 | --- | --- |
-| `monitor` (default when unset) | Report suspicious activity locally and skip firewall action. |
-| `simulate` | Validate the detected address again at the response boundary and report a hypothetical block. |
+| `monitor` (default when unset) | Report suspicious activity locally and record a withheld response decision for applicable candidates. |
+| `simulate` | Evaluate a threshold candidate and record a hypothetical block only when simulation is eligible. |
 
 An empty or unsupported value stops startup with a configuration error.
-Both modes record the original detection event and report thresholds locally.
-Simulation runs without firewall commands or applied rules. Live firewall
-enforcement is currently unavailable. Telegram settings have no effect on
-monitoring, simulation, or the local notification queue.
+Both modes preserve detection, correlation and notification admission.
+The threshold supplies a candidate. Explicit `simulate` mode can only
+authorize simulation. Actual execution authorization and live firewall
+enforcement are unavailable. Simulation runs in memory and never changes
+firewall state. Real Telegram delivery remains disabled.
+
+### Source attribution and protection
+
+Leave `RESPONSE_SIMULATE_LOCAL_SSH=0` (the default) for unverified sources.
+For simulation only, set it to `1` after confirming the configured file is
+a dedicated local OpenSSH feed with trusted write access and direct peer
+attribution. Shared, proxied or replayed sources can obscure where the
+traffic originated. This setting records an operator assertion about the
+feed. The monitor cannot authenticate the file's individual records or
+verify that the reported peer identifies a person or attacker. Apache and
+Nginx access records remain ambiguous for response, including when a server
+rewrites the first address field. Forwarded headers never grant trust.
+
+Every threshold candidate is checked again as a literal source address.
+Loopback, unspecified, multicast, link-local and the IPv4 limited
+broadcast address are automatically protected, including mapped IPv4
+forms. Set `RESPONSE_PROTECTED_NETWORKS` to protect management, proxy,
+shared-service or other infrastructure addresses. The setting accepts up
+to 64 comma-separated IP addresses or CIDRs with no host bits, optional
+spaces around entries, and at most 4,096 characters. A literal matches one
+address. IPv4 targets also match IPv6 CIDRs covering their mapped address.
+Private address space has no blanket exemption. The monitor performs no
+interface discovery and relies on the operator to identify local
+infrastructure beyond the automatic protections. Invalid settings stop
+startup without echoing their values.
+
+### Local response evidence
+
+Response evidence is stored in the local SQLite `response_decisions`
+table. An observation ID also identifies its decision. The row includes
+the rule family, canonical target when available, count, threshold and
+window, policy version, UTC ingestion time, mode, attribution, decision,
+reason and outcome. The authorization field is always
+`execution_unavailable`. Evidence retains a compact context after its
+observation expires. It contains no copy of the raw log text. Apply the
+same access protections as for observations. This data is ordinary
+mutable local state.
+
+| Reason | Decision |
+| --- | --- |
+| `invalid_address` | The response boundary could not validate the target. |
+| `protected_address` | Automatic or configured protection takes precedence. |
+| `monitor_only` | The configured mode withholds simulation. |
+| `attribution_unverified` | The source lacks an operator assertion for this simulation policy. |
+| `attribution_ambiguous` | The web record cannot establish a direct peer for response. |
+| `simulation_eligible` | The eligible candidate is passed to the in-memory simulator. |
+
+Withheld decisions record `not_run`. An eligible decision records
+`simulated` or `simulation_failed`. Outcome messages follow database
+commit. Only threshold candidates enter this table. Within the five-minute
+correlation window, a repeat with the same canonical target, rule family,
+policy version, mode, attribution, threshold and reason reuses the
+existing evidence and skips another simulation. Every new observation
+still counts and advances the checkpoint.
+
+The table admits up to 4,096 rows. At capacity, it retains existing
+evidence and reports degradation for new decisions. Entries strictly
+older than seven UTC days are removed in batches of at most 100. Cleanup
+runs about once a minute while the monitor is running, or once a second
+while a full batch indicates a backlog. Observation retention is
+independent. SQLite can reuse pages after cleanup.
+
+Recoverable evidence write errors roll back the decision's savepoint,
+leave observation, notification and checkpoint handling intact, and report
+evidence degradation. A policy error skips simulation and also reports
+degradation. If SQLite loses the outer transaction or cannot confirm
+commit, the monitor follows its existing storage failure and restart
+behavior. Console output does not claim a committed simulation when
+evidence storage fails.
+
+## Legacy notification credentials
 
 Older versions could include a configured bot token in notification error
 output. Historical exposure is unverified. If you used Telegram with an older
@@ -415,9 +487,9 @@ while an owner is exiting. Each attempt starts one disposable, unprivileged
 Python process using the standard-library spawn context. The lock files
 persist and are reused. Keep them beside the database and leave them in
 place, including after a crash. A stale file does not imply a stale lock.
-Stop older delivery code before upgrading to schema v4 so every delivery
-process uses the same locking protocol. The monitor does not take these
-locks and can continue writing observations.
+Stop older processes before upgrading the state schema and use matching
+versions of the monitor and delivery code. The monitor does not take
+delivery locks and can continue writing observations.
 A transport's explicit configuration is passed in memory through private
 bootstrap IPC. Credentials are excluded from process arguments, temporary
 files, diagnostics, and SQLite. The child returns one bounded, sanitized

@@ -22,12 +22,16 @@ class ThresholdDecision:
         return self.count >= self.threshold
 
 
+def ingestion_window() -> tuple[datetime, datetime]:
+    ingested_at = utc_now()
+    return ingested_at, ingested_at - timedelta(minutes=WINDOW_MINUTES)
+
+
 def correlate(
     event: DetectionEvent,
     threshold: int,
     record_and_count: Callable[[DetectionEvent, datetime, datetime], int],
 ) -> ThresholdDecision:
-    ingested_at = utc_now()
-    window_start = ingested_at - timedelta(minutes=WINDOW_MINUTES)
+    ingested_at, window_start = ingestion_window()
     count = record_and_count(event, ingested_at, window_start)
     return ThresholdDecision(count, threshold)
