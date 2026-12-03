@@ -2,7 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from src.events import DetectionEvent
+from .events import DetectionEvent
 
 
 WINDOW_MINUTES = 5

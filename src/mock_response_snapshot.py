@@ -9,13 +9,13 @@ from hashlib import sha256
 from pathlib import Path
 from threading import get_ident
 
-from src.delivery_lock import DeliveryBusyError, DeliveryLockError, delivery_lock
-from src.mock_response_executor import (
+from .delivery_lock import DeliveryBusyError, DeliveryLockError, delivery_lock
+from .mock_response_executor import (
     LEGACY_ACTION_ID, MAX_MOCK_DECISION_ID, MAX_MOCK_RECORDS, MAX_MOCK_REQUEST_AGE, ORDERED_ACTION_ID,
     MockAction, MockMatch, MockPermit, canonical_mock_action, is_utc, ordered_action_id,
 )
-from src.mock_response_lifecycle import MAX_PENDING_PROPOSALS, MockJournal, MockRecord, MockStatus, validate_mock_record
-from src.response_policy import POLICY_VERSION
+from .mock_response_lifecycle import MAX_PENDING_PROPOSALS, MockJournal, MockRecord, MockStatus, validate_mock_record
+from .response_policy import POLICY_VERSION
 
 
 LEGACY_SNAPSHOT_VERSION = 1

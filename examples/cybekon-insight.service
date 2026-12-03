@@ -8,11 +8,11 @@ Type=exec
 User=cybekon-insight
 Group=cybekon-insight
 EnvironmentFile=/etc/cybekon-insight/monitor.conf
-Environment=PYTHON_DOTENV_DISABLED=1
+Environment=PYTHONUNBUFFERED=1
 StateDirectory=cybekon-insight
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/cybekon-insight
-ExecStart=/opt/cybekon-insight/.venv/bin/python -B -u /opt/cybekon-insight/main.py
+ExecStart=/opt/cybekon-insight/.venv/bin/cybekon-monitor --state-dir /var/lib/cybekon-insight/db
 Restart=on-failure
 RestartPreventExitStatus=2
 RestartSec=5s

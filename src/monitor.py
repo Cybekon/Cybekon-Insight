@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
 
-from src.checkpoints import Checkpoint, Progress
-from src.log_files import file_identity, open_log
+from .checkpoints import Checkpoint, Progress
+from .log_files import file_identity, open_log
 
 
 MAX_RECORD_BYTES = 64 * 1024

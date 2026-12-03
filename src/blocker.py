@@ -1,6 +1,6 @@
 from typing import Literal
 
-from src.addresses import canonical_address
+from .addresses import canonical_address
 
 
 def simulate_block(address: str) -> Literal["simulated", "invalid_address"]:

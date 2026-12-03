@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from time import monotonic
 
-from src import correlation
+from . import correlation
 
 
 DEFAULT_RETENTION_DAYS = 7

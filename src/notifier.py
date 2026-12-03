@@ -8,9 +8,9 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPResponse, HTTPSConnection
 from math import ceil
 
-from src.correlation import utc_now
-from src.events import RULE_FAMILIES
-from src.notifications import (
+from .correlation import utc_now
+from .events import RULE_FAMILIES
+from .notifications import (
     MAX_PROVIDER_PAUSE_SECONDS,
     MAX_PROVIDER_RETRY_SECONDS,
     NotificationPayload,

@@ -2,7 +2,7 @@ import os
 import stat
 from pathlib import Path
 
-from src.notifier import TelegramTransport
+from .notifier import TelegramTransport
 
 
 _CREDENTIAL_LIMIT = 256

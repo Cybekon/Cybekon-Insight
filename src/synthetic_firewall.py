@@ -8,14 +8,14 @@ from ipaddress import IPv4Network, IPv6Network, ip_address
 from math import floor
 from threading import Lock
 
-from src.firewall_json import (
+from .firewall_json import (
     ADDRESS_SETS, FAMILY, MAX_REVISION, TABLE, FirewallJsonError, FirewallMutation, FirewallObservation,
     MutationKind, SyntheticScope, build_mutation, element_comment, json_bytes, parse_observation,
     parse_receipt, receipt_bytes,
 )
-from src.mock_response_executor import MAX_MOCK_RECORDS, MockAction, MockEntry, MockExecutor, MockMatch, MockPermit, is_utc
-from src.mock_response_lifecycle import MockJournal, MockRecord, MockStatus
-from src.synthetic_firewall_worker import SyntheticReceiptWorker
+from .mock_response_executor import MAX_MOCK_RECORDS, MockAction, MockEntry, MockExecutor, MockMatch, MockPermit, is_utc
+from .mock_response_lifecycle import MockJournal, MockRecord, MockStatus
+from .synthetic_firewall_worker import SyntheticReceiptWorker
 
 
 class SyntheticFirewallError(OSError):

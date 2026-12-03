@@ -4,11 +4,11 @@ from datetime import datetime, timezone
 from enum import Enum
 from math import isfinite
 
-from src.mock_response_executor import (
+from .mock_response_executor import (
     LEGACY_ACTION_ID, MAX_MOCK_RECORDS, MOCK_SCOPE, MockAction, MockEntry, MockExecutor, MockMatch, MockPermit,
     canonical_mock_action, is_utc, valid_mock_permit,
 )
-from src.response_policy import Attribution, ResponseDecision
+from .response_policy import Attribution, ResponseDecision
 
 
 class MockStatus(str, Enum):

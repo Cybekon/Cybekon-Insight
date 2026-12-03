@@ -6,16 +6,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
 
-from src import correlation
-from src.delivery_lock import delivery_lock
-from src.notifications import (
+from . import correlation
+from .delivery_lock import delivery_lock
+from .notifications import (
     DeliveryState, EnqueueOutcome, NotificationPayload, TransportOutcome, TransportResult,
 )
-from src.provider_control import (
+from .provider_control import (
     HoldControlError, HoldReason, HoldRelease, ProviderStatus, extend_pause,
     prepare_provider_schema, read_provider_status, release_hold, set_hold, valid_hold_id,
 )
-from src.sqlite_state import StorageSchemaError, run_sqlite, utc_text
+from .sqlite_state import StorageSchemaError, run_sqlite, utc_text
 
 
 MAX_PENDING = 256

@@ -1,8 +1,8 @@
 import re
 from urllib.parse import parse_qsl, unquote
 
-from src.events import DetectionEvent
-from src.log_parser import parse_ssh, parse_web
+from .events import DetectionEvent
+from .log_parser import parse_ssh, parse_web
 
 
 _SSH_RULES = {

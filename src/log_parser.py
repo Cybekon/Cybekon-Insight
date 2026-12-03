@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from src.addresses import canonical_address
+from .addresses import canonical_address
 
 
 _SSH_ENVELOPE = re.compile(

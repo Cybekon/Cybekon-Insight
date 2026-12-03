@@ -1,11 +1,20 @@
+import argparse
 import os
 import re
+from pathlib import Path
 
-from src.response_policy import ResponseMode, ResponsePolicy, parse_protected_networks
-from src.retention import DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS
+from .response_policy import ResponseMode, ResponsePolicy, parse_protected_networks
+from .retention import DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS
 
 
-def load_config():
+def absolute_state_directory(value: str) -> Path:
+    directory = Path(value)
+    if not directory.is_absolute():
+        raise argparse.ArgumentTypeError("The state directory must be an absolute path.")
+    return directory
+
+
+def load_config(*, require_absolute_log: bool = False):
     log_path = os.getenv("LOG_FILE_PATH", "").strip()
     threshold_raw = os.getenv("THRESHOLD", "5").strip()
     response_mode = os.getenv("RESPONSE_MODE", "monitor").strip()
@@ -13,9 +22,11 @@ def load_config():
     notification_mode = os.getenv("NOTIFICATION_MODE", "disabled").strip()
 
     if not log_path:
-        raise ValueError(
-            "LOG_FILE_PATH is missing. Set it in your .env file."
-        )
+        if require_absolute_log:
+            raise ValueError("LOG_FILE_PATH is missing. Set it in the monitor environment.")
+        raise ValueError("LOG_FILE_PATH is missing. Set it in your .env file.")
+    if require_absolute_log and not Path(log_path).is_absolute():
+        raise ValueError("LOG_FILE_PATH must be an absolute path.")
 
     try:
         threshold = int(threshold_raw)

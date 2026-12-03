@@ -9,7 +9,7 @@ from multiprocessing.process import BaseProcess
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from src.firewall_json import MAX_RECEIPT_BYTES
+from .firewall_json import MAX_RECEIPT_BYTES
 
 
 _CLEANUP_SECONDS = 1.0

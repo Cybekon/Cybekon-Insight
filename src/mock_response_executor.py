@@ -6,8 +6,8 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from ipaddress import IPv4Network, IPv6Network, ip_address
 
-from src.addresses import canonical_address
-from src.response_policy import MAX_PROTECTED_NETWORKS, POLICY_VERSION, is_protected_address
+from .addresses import canonical_address
+from .response_policy import MAX_PROTECTED_NETWORKS, POLICY_VERSION, is_protected_address
 
 
 MOCK_SCOPE = "cybekon-insight-mock"

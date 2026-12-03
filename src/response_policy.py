@@ -2,8 +2,8 @@ from dataclasses import dataclass
 from enum import Enum
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 
-from src.addresses import canonical_address
-from src.correlation import ThresholdDecision
+from .addresses import canonical_address
+from .correlation import ThresholdDecision
 
 
 POLICY_VERSION = 1

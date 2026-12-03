@@ -7,14 +7,14 @@ from enum import Enum
 from ipaddress import IPv4Network, IPv6Network, ip_address
 from math import floor
 
-from src.addresses import canonical_address
-from src.mock_response_executor import (
+from .addresses import canonical_address
+from .mock_response_executor import (
     LEGACY_ACTION_ID, MAX_MOCK_LIFETIME_SECONDS, MAX_MOCK_RECORDS, MOCK_ACTION_KIND, MOCK_SCOPE,
     ORDERED_ACTION_ID, MockAction, MockEntry, MockMatch, is_utc, match_mock_entries,
     ordered_action_id, valid_mock_permit,
 )
-from src.mock_response_lifecycle import MockRecord, MockStatus, validate_mock_record
-from src.response_policy import is_protected_address
+from .mock_response_lifecycle import MockRecord, MockStatus, validate_mock_record
+from .response_policy import is_protected_address
 
 
 TABLE = "cybekon_insight"

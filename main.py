@@ -1,160 +1,16 @@
-import errno
-import signal
-import sqlite3
-import sys
-from collections.abc import Callable
-from contextlib import closing
+"""Run the monitor from a development checkout."""
 
-from dotenv import load_dotenv
-
-from src.checkpoints import CheckpointError
-from src.config import load_config
-from src.correlation import WINDOW_MINUTES, ingestion_window
-from src.database import SecurityDB
-from src.detector import DetectionEngine
-from src.log_files import LogSourceError
-from src.monitor import tail_file
-from src.response_evidence import EvidenceDisposition, SimulationOutcome
-from src.response_policy import DecisionReason
-from src.retention import RetentionMaintenance
-from src.sqlite_state import storage_diagnostic
-
-
-def main(*, stop_requested: Callable[[], bool] = lambda: False) -> int:
-    try:
-        config = load_config()
-    except ValueError as error:
-        print(f"[CONFIG ERROR] {error}")
-        return 2
-    if stop_requested():
-        print("Monitoring stopped by request.")
-        return 0
-
-    log_path = config["log_path"]
-    threshold = config["threshold"]
-    response_mode = config["response_mode"]
-    response_policy = config["response_policy"]
-    notification_mode = config["notification_mode"]
-    notification_threshold = threshold if notification_mode == "queue" else None
-
-    print("[MONITOR] Initializing local state.", flush=True)
-    print(
-        f"Suspicious activity threshold: {threshold} events per rule family "
-        f"in {WINDOW_MINUTES} minutes"
-    )
-    print(f"Response mode: {response_mode}")
-    print(f"Notification mode: {notification_mode}")
-
-    engine = DetectionEngine()
-
-    try:
-        db = SecurityDB()
-        saved = db.load_checkpoint()
-        maintenance = RetentionMaintenance(config["retention_days"], db.purge_expired)
-        response_degraded = None
-
-        def maintain() -> None:
-            maintenance.run_if_due()
-            db.response_maintenance.run_if_due()
-            if db.notifications.maintain_if_due():
-                db.notifications.report_monitor_health(notification_mode)
-
-        maintain()
-        with closing(tail_file(
-            log_path, saved, db.advance_checkpoint, on_idle=maintain,
-            stop_requested=stop_requested,
-        )) as records:
-            for record in records:
-                if stop_requested():
-                    break
-                maintain()
-                event = engine.detect(record.text)
-                if event is None:
-                    db.advance_checkpoint(record.progress)
-                    continue
-
-                ingested_at, window_start = ingestion_window()
-                observation = db.record_observation(
-                    event, ingested_at, window_start, progress=record.progress,
-                    notification_threshold=notification_threshold,
-                    response_threshold=threshold, response_policy=response_policy,
-                )
-                ip = event.ip
-                print(
-                    f"[DETECTOR] Suspicious events for {ip}: "
-                    f"{observation.count}/{threshold} ({event.family})"
-                )
-
-                response = observation.response
-                if response is None:
-                    continue
-
-                print(
-                    f"[ALERT] Suspicious activity threshold reached for {ip}. "
-                    f"Rule family: {event.family}."
-                )
-                if response.disposition is EvidenceDisposition.REPEAT:
-                    continue
-                if response.decision is None:
-                    if response.disposition is not response_degraded:
-                        print(f"[RESPONSE] Degraded: local decision evidence unavailable "
-                              f"({response.disposition.value}).")
-                        response_degraded = response.disposition
-                    continue
-
-                response_degraded = None
-                if response.outcome is SimulationOutcome.SIMULATED:
-                    print(f"[RESPONSE] Simulated block for {response.decision.address}. "
-                          "No firewall rule was applied.")
-                elif response.outcome is SimulationOutcome.FAILED:
-                    print("[RESPONSE] Simulation unsuccessful (simulation_failed).")
-                elif response.decision.reason is DecisionReason.MONITOR_ONLY:
-                    print("[RESPONSE] Monitoring only. Firewall action skipped.")
-                else:
-                    print(f"[RESPONSE] Withheld ({response.decision.reason.value}).")
-    except KeyboardInterrupt:
-        print("\nMonitoring stopped by user.")
-        return 0
-    except sqlite3.Error as error:
-        print(f"\n[STORAGE ERROR] Monitoring stopped: {storage_diagnostic(error)}")
-        return 1
-    except PermissionError:
-        print("\n[ERROR] Monitoring stopped: log or local state access denied.")
-        print("Check that the monitoring account can read the log and write its local state.")
-        return 1
-    except (CheckpointError, LogSourceError) as error:
-        print(f"\n[ERROR] Monitoring stopped: {error}")
-        return 1
-    except OSError as error:
-        if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
-            print("\n[STORAGE ERROR] Monitoring stopped: filesystem space or quota exhausted.")
-        else:
-            detail = f" (OS error {error.errno})" if error.errno is not None else ""
-            print(f"\n[ERROR] Monitoring stopped: log or local state I/O failed{detail}.")
-        return 1
-    except Exception:
-        print("\n[ERROR] Monitoring stopped: unexpected application failure.")
-        return 1
-
-    if stop_requested():
-        print("\nMonitoring stopped by request.")
-    return 0
+from src.monitor_cli import main, run_with_shutdown
 
 
 def run_cli() -> int:
-    stopping = False
+    from dotenv import load_dotenv
 
-    def request_stop(_signum, _frame):
-        nonlocal stopping
-        stopping = True
-
-    previous = signal.signal(signal.SIGTERM, request_stop) if sys.platform == "linux" else None
-    try:
+    def start(stop_requested):
         load_dotenv()
-        return main(stop_requested=lambda: stopping)
-    finally:
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        return main(stop_requested=stop_requested)
+
+    return run_with_shutdown(start)
 
 
 if __name__ == "__main__":

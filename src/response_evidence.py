@@ -4,11 +4,11 @@ from datetime import datetime, timedelta
 from enum import Enum
 from time import monotonic
 
-from src import blocker, correlation
-from src.correlation import ThresholdDecision
-from src.events import DetectionEvent
-from src.response_policy import POLICY_VERSION, ResponseDecision, ResponsePolicy
-from src.sqlite_state import StorageSchemaError, run_sqlite, utc_text
+from . import blocker, correlation
+from .correlation import ThresholdDecision
+from .events import DetectionEvent
+from .response_policy import POLICY_VERSION, ResponseDecision, ResponsePolicy
+from .sqlite_state import StorageSchemaError, run_sqlite, utc_text
 
 
 MAX_DECISIONS = 4096

@@ -5,11 +5,11 @@ from enum import Enum
 from threading import Event
 from typing import TYPE_CHECKING
 
-from src import correlation
+from . import correlation
 
 
 if TYPE_CHECKING:
-    from src.notification_store import NotificationStore
+    from .notification_store import NotificationStore
 
 
 class EnqueueOutcome(Enum):

@@ -2,14 +2,12 @@ import argparse
 import json
 import sqlite3
 from dataclasses import asdict
-from pathlib import Path
-
-from src.correlation import utc_now
-from src.database import SCHEMA_VERSION
-from src.delivery_lock import DeliveryBusyError, DeliveryLockError
-from src.notification_store import NotificationStore
-from src.provider_control import HoldControlError, valid_hold_id
-from src.sqlite_state import prepare_state, storage_diagnostic
+from .config import absolute_state_directory
+from .correlation import utc_now
+from .database import open_notification_state
+from .delivery_lock import DeliveryBusyError, DeliveryLockError
+from .provider_control import HoldControlError, valid_hold_id
+from .sqlite_state import storage_diagnostic
 
 
 class _ControlParser(argparse.ArgumentParser):
@@ -18,12 +16,15 @@ class _ControlParser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _ControlParser(description="Manage local notification holds while delivery is stopped.")
-    parser.add_argument("--state-dir", required=True, type=Path, help="Directory of the existing state database")
+    parser = _ControlParser(description="Manage local notification holds while delivery is stopped.",
+                            allow_abbrev=False)
+    parser.add_argument("--state-dir", required=True, type=absolute_state_directory,
+                        help="Absolute directory of the existing state database")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status", help="Inspect provider pauses, holds and attempted state")
     commands.add_parser("recover", help="Record abandoned attempts as uncertain")
-    release = commands.add_parser("release-hold", help="Release an inspected operator hold")
+    release = commands.add_parser("release-hold", help="Release an inspected operator hold",
+                                  allow_abbrev=False)
     release.add_argument("--hold-id", required=True)
     release.add_argument("--confirm-provider-clear", action="store_true", required=True)
     args = parser.parse_args(argv)
@@ -31,9 +32,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("A valid local hold identifier is required.")
 
     try:
-        path = prepare_state(args.state_dir, "security_events.db", create=False)
-        store = NotificationStore(path, read_only=args.action == "status")
-        store.validate_control_schema(SCHEMA_VERSION)
+        store = open_notification_state(args.state_dir, read_only=args.action == "status")
         now = utc_now()
         if args.action == "status":
             provider, attempted = store.operator_status(now)

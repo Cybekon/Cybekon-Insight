@@ -15,18 +15,18 @@ from threading import Event, get_ident
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from src.mock_response_executor import (
+from .mock_response_executor import (
     LEGACY_ACTION_ID, MAX_MOCK_REQUEST_AGE, MOCK_SCOPE, ORDERED_ACTION_ID, MockAction, MockEntry, MockExecutor, MockPermit,
     canonical_mock_action,
 )
-from src.mock_response_lifecycle import (
+from .mock_response_lifecycle import (
     MAX_PENDING_PROPOSALS, MockJournal, MockResponseLifecycle, MockResult, MockStatus, MockTime,
 )
-from src.mock_response_snapshot import open_mock_journal
-from src.response_policy import Attribution, DecisionReason, ResponseDecision, ResponseMode, ResponsePolicy
+from .mock_response_snapshot import open_mock_journal
+from .response_policy import Attribution, DecisionReason, ResponseDecision, ResponseMode, ResponsePolicy
 
 if TYPE_CHECKING:
-    from src.synthetic_firewall import SyntheticFirewall
+    from .synthetic_firewall import SyntheticFirewall
 
 
 PROTOCOL_VERSION = 1
@@ -479,7 +479,7 @@ def open_mock_ipc(
         if synthetic_firewall is None:
             executor = MockExecutor(entries=entries, protected_networks=policy.protected_networks)
         else:
-            from src.synthetic_firewall import StructuredMockExecutor, SyntheticFirewall
+            from .synthetic_firewall import StructuredMockExecutor, SyntheticFirewall
 
             if not isinstance(synthetic_firewall, SyntheticFirewall) or synthetic_firewall.scope.generation != generation:
                 raise MockIpcError("Structured fixture does not match the journal generation.")

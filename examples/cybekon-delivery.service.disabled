@@ -1,0 +1,22 @@
+# Review example only. Leave the .disabled file uninstalled.
+[Unit]
+Description=Cybekon Insight Community disabled delivery check
+
+[Service]
+Type=oneshot
+User=cybekon-delivery
+Group=cybekon-delivery
+EnvironmentFile=/etc/cybekon-insight/notification-delivery.conf
+ExecStart=/opt/cybekon-insight/.venv/bin/cybekon-delivery
+TimeoutStartSec=15s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX

@@ -5,11 +5,75 @@ matching events in SQLite, and reports when a source address and rule family
 reach a configurable threshold. The heuristics cover some SSH failed
 logins, invalid users, SQL injection patterns, and directory traversal patterns.
 
-## Run the monitor
+## Install and run
 
-These instructions apply to the `dev` branch. Use Python 3.10 or later.
-Run as an unprivileged account with read access to the selected log and
-write access to the local working directory.
+The Community development package targets Linux with Python 3.10 or
+later. Windows supports local development and tests. Run the monitor
+as an unprivileged user with read access to the selected log and
+exclusive control of its local state directory.
+
+From a reviewed Community source revision, build and install into
+user-owned virtual environments:
+
+```bash
+python3 -m venv "$HOME/.local/venvs/cybekon-build"
+python3 -m venv "$HOME/.local/venvs/cybekon-insight"
+build_python="$HOME/.local/venvs/cybekon-build/bin/python"
+app_bin="$HOME/.local/venvs/cybekon-insight/bin"
+"$build_python" -m pip wheel --no-deps --wheel-dir dist .
+"$app_bin/python" -m pip install dist/cybekon_insight-1.1.0.dev0-py3-none-any.whl
+"$app_bin/python" -m pip check
+```
+
+The build backend is setuptools 78.1.1. The runtime dependency is pinned
+in `requirements.txt`. For an offline build and installation, use a
+reviewed local wheel directory containing the pinned build and runtime
+dependencies, and pass `--no-index --find-links /absolute/wheelhouse`
+to the pip commands. Record the source revision, tool versions, dependency
+hashes and built wheel hash together. The Python wheel includes package
+code, executable metadata and the Apache 2.0 license. Use the reviewed
+source revision for the service and configuration examples.
+
+Run the installed monitor from any directory:
+
+```bash
+export LOG_FILE_PATH=/var/log/cybekon/input.log
+state_dir="$HOME/.local/state/cybekon-insight"
+mkdir -p -m 700 "$state_dir"
+"$app_bin/cybekon-monitor" --state-dir "$state_dir"
+```
+
+The command takes its settings from the process environment and requires
+absolute log and state paths. It performs no automatic `.env` discovery.
+Use [the environment example](examples/monitor.conf) as a settings
+reference. `THRESHOLD` defaults to five. `RESPONSE_MODE` defaults to
+`monitor`, and `simulate` is available for explicitly eligible events.
+`NOTIFICATION_MODE=queue` opts into local notification intents.
+Real Telegram delivery and firewall enforcement are unavailable.
+
+The state directory contains `security_events.db` and may contain
+SQLite sidecars and notification locks. Keep the directory and its
+parents trusted, restrict access to the original matching log records
+stored in SQLite, and use one monitor per state database. On Linux,
+new state directories and the database use modes 0700 and 0600
+respectively. The service example sets a restrictive umask. The response
+recovery snapshot has its own separate, mock-only lifecycle and is
+outside this state path contract.
+
+Press Ctrl+C or send SIGTERM on Linux before removing or replacing the
+package. Check the shutdown result before backing up state. Keep
+SQLite state and any sidecars together under a consistent offline
+backup or SQLite backup procedure. To reuse an existing state directory,
+back it up and explicitly pass its absolute path. Monitor startup
+validates state and applies supported schema upgrades to that database.
+Use `"$app_bin/python" -m pip uninstall cybekon-insight` to remove the
+installed package and commands. Existing configuration and state stay
+on disk. Review their retention separately.
+
+### Development checkout
+
+The checkout workflow uses the `dev` branch and writes to the
+local working directory.
 
 ```bash
 git clone --branch dev --single-branch https://github.com/Cybekon/Cybekon-Insight.git
@@ -21,9 +85,8 @@ cp .env.example .env
 ```
 
 Set `LOG_FILE_PATH` in `.env` to a readable log file. The example uses
-`/var/log/auth.log` on Linux. Set `THRESHOLD` to a positive integer. The
-monitor counts observations per address and rule family in a five-minute
-window. The threshold defaults to five.
+`/var/log/auth.log` on Linux. The monitor counts observations per address
+and rule family in a five-minute window.
 
 ```bash
 python main.py
@@ -69,22 +132,16 @@ log destination or a narrowly scoped group grant can provide this access.
 The account needs write access to its own persistent state directory.
 Monitoring requires no sudo, firewall capabilities, or IP connectivity.
 
-The [systemd example](examples/cybekon-insight.service) shows a system
-service for operator review. It assumes an existing `cybekon-insight`
-account and group, an installation at `/opt/cybekon-insight`, and an
-operator-managed `/etc/cybekon-insight/monitor.conf` with environment
-assignments such as these:
-
-```ini
-LOG_FILE_PATH=/var/log/cybekon/input.log
-THRESHOLD=5
-RESPONSE_MODE=monitor
-```
+The [systemd example](examples/cybekon-insight.service) is for operator
+review. It assumes an existing `cybekon-insight` account and group, an
+administrator-owned wheel installation with its virtual environment at
+`/opt/cybekon-insight/.venv`, and a protected operator-managed environment
+file at `/etc/cybekon-insight/monitor.conf`.
+[Monitor configuration example](examples/monitor.conf)
 
 Use a source matching a supported format and keep the log outside the
-service's private home and temporary directories. The unit uses
-`/var/lib/cybekon-insight` for its working directory and keeps state there
-across restarts. Its restart policy retries operational failures within
+service's private home and temporary directories. The installed command
+receives `/var/lib/cybekon-insight/db` explicitly. Its restart policy retries operational failures within
 the start limit. Correct invalid configuration before restarting.
 `Type=exec` reports successful execution of Python, which can occur while
 the application is waiting for its log. Check the application's
@@ -876,7 +933,7 @@ Use the current application schema. The commands do not create or migrate
 databases, load `.env`, or contact a provider.
 
 ```sh
-python -B -m src.notification_control --state-dir /var/lib/cybekon-insight/db status
+cybekon-notifications --state-dir /var/lib/cybekon-insight/db status
 ```
 
 `status` is read-only. Its JSON shows any still-active finite pause, the
@@ -898,7 +955,7 @@ requires particular care because the full interval may be unavailable.
 Replace `HOLD_ID` with the identifier from the current status output.
 
 ```sh
-python -B -m src.notification_control --state-dir /var/lib/cybekon-insight/db \
+cybekon-notifications --state-dir /var/lib/cybekon-insight/db \
   release-hold --hold-id HOLD_ID --confirm-provider-clear
 ```
 
@@ -910,15 +967,23 @@ reports invalid arguments.
 
 ### Linux delivery deployment preparation
 
-The [delivery configuration example](examples/notification-delivery.conf)
-contains only a disabled, non-secret setting. A future owner must explicitly
-select `telegram` and supply the protected `telegram_token` and
-`telegram_chat_id` files. The loader validates the provider, file type and
-size, POSIX file permissions, and credential formats before constructing
-the transport. Disabled mode does not look at the credential directory.
-The CLI has no provider enablement command.
+The installed `cybekon-delivery` command exits successfully with a
+disabled status when `NOTIFICATION_PROVIDER` is unset or set to
+`disabled`. It opens no state, reads no credentials and starts no
+workers. Other values, including `telegram`, fail with status 2. Its
+optional `--state-dir` accepts an absolute path and is unused in disabled
+mode. Use `cybekon-notifications` to inspect or recover existing local state.
+[Disabled configuration](examples/notification-delivery.conf) · [Disabled unit](examples/cybekon-delivery.service.disabled)
 
-For a future systemd delivery owner, prefer service-scoped `LoadCredential=`
+The disabled oneshot unit assumes a separate `cybekon-delivery` user and
+group, a protected environment file and the same administrator-owned
+installation. It has no install target, access to the monitor database,
+credential mounts or IP access requirement. Leave it uninstalled. It
+only models a disabled startup check.
+
+For a future systemd delivery owner, review the existing provisioner
+for the protected `telegram_token` and `telegram_chat_id` files and
+service-scoped `LoadCredential=`
 files delivered under `CREDENTIALS_DIRECTORY`. Keep source credentials
 under restricted administrative access. Avoid secret values in unit text,
 general environment assignments, process arguments, or examples. The owner
@@ -942,10 +1007,12 @@ Integration tests on Windows and Ubuntu WSL2 exercise log ingestion,
 supervised workers, mocked HTTPS, and persisted outcomes. Transient WSL2
 user units also rehearsed monitor restart, synthetic systemd credential
 mounts and rotation, and abandoned-owner recovery with IPv4 and IPv6 socket
-creation denied. The delivery unit used a test-only driver. A supported
-delivery executable and the exact Linux reference-host service, identity,
-permissions, credential mount, and network restrictions still require
-separately authorized verification before activation.
+creation denied. That rehearsal used a synthetic driver. Supervised
+delivery is still verified through trusted Python test fixtures. The
+installed disabled command does not select a transport. The runnable
+owner profile, dedicated identity, shared state and lock permissions,
+credentials and provider egress still require separately authorized host
+verification before activation.
 
 The generic queue, outcome, and worker interfaces can support other
 adapters. This version has one provider throttle per state database.

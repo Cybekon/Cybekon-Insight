@@ -5,7 +5,7 @@ from datetime import datetime
 from enum import Enum
 from uuid import uuid4
 
-from src.sqlite_state import StorageSchemaError, utc_text
+from .sqlite_state import StorageSchemaError, utc_text
 
 
 class HoldReason(str, Enum):

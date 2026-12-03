@@ -11,10 +11,10 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from src.correlation import utc_now
-from src.delivery_lock import DeliveryBusyError, delivery_lock
-from src.notification_store import NotificationStore
-from src.notifications import (
+from .correlation import utc_now
+from .delivery_lock import DeliveryBusyError, delivery_lock
+from .notification_store import NotificationStore
+from .notifications import (
     NotificationPayload, Transport, TransportOutcome, TransportResult, run_delivery, transport_outcome,
 )
 

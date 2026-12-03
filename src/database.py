@@ -2,22 +2,24 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
-from src.checkpoints import Checkpoint, CheckpointError, Progress
-from src.correlation import ThresholdDecision
-from src.events import DetectionEvent
-from src.notification_store import NotificationStore, enqueue, prepare_notification_schema
-from src.notifications import EnqueueOutcome, should_queue
-from src.provider_control import prepare_provider_schema
-from src.response_evidence import (
+from .checkpoints import Checkpoint, CheckpointError, Progress
+from .correlation import ThresholdDecision
+from .events import DetectionEvent
+from .notification_store import NotificationStore, enqueue, prepare_notification_schema
+from .notifications import EnqueueOutcome, should_queue
+from .provider_control import prepare_provider_schema
+from .response_evidence import (
     EvidenceDisposition, ResponseEvidenceMaintenance, ResponseResult, prepare_response_schema, record_response,
 )
-from src.response_policy import ResponsePolicy
-from src.retention import RETENTION_BATCH_SIZE
-from src.sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
+from .response_policy import ResponsePolicy
+from .retention import RETENTION_BATCH_SIZE
+from .sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
 
 
 SCHEMA_VERSION = 5
+STATE_FILENAME = "security_events.db"
 _CORRELATION_COLUMNS = ("rule_family", "log_source", "event_time")
 _ALERT_COLUMNS = {
     "id": ("INTEGER", 1),
@@ -188,9 +190,16 @@ class RecordedObservation:
     response: ResponseResult | None
 
 
+def open_notification_state(directory: Path, *, read_only: bool = False) -> NotificationStore:
+    path = prepare_state(directory, STATE_FILENAME, create=False)
+    store = NotificationStore(path, read_only=read_only)
+    store.validate_control_schema(SCHEMA_VERSION)
+    return store
+
+
 class SecurityDB:
     def __init__(
-        self, db_folder: str | os.PathLike[str] = "db", db_name: str = "security_events.db"
+        self, db_folder: str | os.PathLike[str] = "db", db_name: str = STATE_FILENAME
     ):
         self.db_folder = db_folder
         path = prepare_state(db_folder, db_name)
