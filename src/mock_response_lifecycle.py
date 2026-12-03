@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -134,9 +135,13 @@ class MockJournal:
 class MockResponseLifecycle:
     """Single-coordinator lifecycle for synthetic state and explicit clock samples."""
 
-    def __init__(self, journal: MockJournal, executor: MockExecutor, started: MockTime):
+    def __init__(
+        self, journal: MockJournal, executor: MockExecutor, started: MockTime,
+        *, may_mutate: Callable[[], bool] | None = None,
+    ):
         self._journal = journal
         self._executor = executor
+        self._may_mutate = may_mutate
         records = journal.snapshot()
         self._latest_utc = max((record.updated_at for record in records), default=started.utc)
         self._latest_utc = max(started.utc, self._latest_utc)
@@ -209,6 +214,18 @@ class MockResponseLifecycle:
             return MockResult(record.status, action_id, reason)
         return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
 
+    def status(self, action_id: str) -> MockResult:
+        """Read the exact current outcome without changing recovery state."""
+        if self._journal.degraded:
+            return _JOURNAL_UNAVAILABLE
+        record = self._journal.get(action_id)
+        if record is None:
+            return MockResult(MockStatus.WITHHELD, action_id, "unknown_action")
+        return self._existing(record)
+
+    def _mutation_window_open(self) -> bool:
+        return self._may_mutate is None or self._may_mutate()
+
     def submit(self, proposed: MockAction, decision: ResponseDecision, at: MockTime) -> MockResult:
         if self._journal.degraded:
             return _JOURNAL_UNAVAILABLE
@@ -252,11 +269,15 @@ class MockResponseLifecycle:
         if len(records) >= MAX_MOCK_RECORDS:
             return MockResult(MockStatus.EVIDENCE_DEGRADED, action_id, "mock_journal_capacity")
 
+        if not self._mutation_window_open():
+            return MockResult(MockStatus.WITHHELD, action_id, "processing_deadline")
         pending = MockRecord(action, MockStatus.APPLY_PENDING, at.utc, permit=permit, admitted_at=at.utc)
         result = self._save(pending)
         if result.status is not MockStatus.APPLY_PENDING:
             return result
         self._deadlines[action_id] = at.elapsed + (action.expires_at - at.utc).total_seconds()
+        if not self._mutation_window_open():
+            return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "processing_deadline")
         try:
             accepted = self._executor.apply(action, at.utc)
         except OSError:
@@ -298,6 +319,8 @@ class MockResponseLifecycle:
         action_id = action.action_id
         if self._inspect(action) is not MockMatch.EXACT:
             return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
+        if not self._mutation_window_open():
+            return MockResult(MockStatus.WITHHELD, action_id, "processing_deadline")
         pending = replace(
             record, status=MockStatus.REMOVAL_PENDING, removal_outcome=outcome,
             updated_at=self._latest_utc,
@@ -305,6 +328,8 @@ class MockResponseLifecycle:
         result = self._save(pending)
         if result.status is not MockStatus.REMOVAL_PENDING:
             return result
+        if not self._mutation_window_open():
+            return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "processing_deadline")
         try:
             accepted = self._executor.remove(action)
         except OSError:

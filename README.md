@@ -417,7 +417,7 @@ firewall effect from any mock result.
 A mock request has a stable action ID, local decision reference,
 canonical target, action kind, policy version, issue time and expiry.
 An eligible simulation decision must match the target. An independently
-provisioned test permit must match the full request and mock ownership
+supplied mock permit must match the full request and mock ownership
 scope. The executor rechecks authorization, protected ranges and
 freshness at application. Requests are eligible for less than 60 seconds
 after issue and have a fixed lifetime of 1 to 300 seconds from issue.
@@ -476,19 +476,104 @@ Tests supply UTC and monotonic samples. A running coordinator uses both to
 detect a due expiry. Reopen keeps the original UTC deadline and computes
 the remaining budget using supplied UTC and recorded transition time.
 New admissions pause while UTC is behind recorded or observed time.
-Cleanup happens when the harness requests it. Cross-process monotonic
+The IPC service checks for due expiry while it runs. A standalone
+coordinator checks when its caller requests cleanup. Cross-process monotonic
 continuity and kernel-managed expiry are outside this mock's guarantees.
 
 The snapshot retains all records, including terminal records and consumed
-permits, for the supplied generation. Capacity pauses new admissions
+permits, for the supplied generation. After 64 admitted actions, even
+when all have completed, capacity prevents further admissions in that
+generation. Existing records remain available for recovery and rollback
 without deleting unfinished recovery information or releasing replay
 guards. SQLite remains at schema 5. Historical response evidence and its
 retention are independent of the mock journal.
 
+#### Restricted local mock IPC
+
+`src.mock_response_ipc.open_mock_ipc` opens a standalone Linux endpoint
+and its durable journal. Call `service.serve(stop_event)` in the same
+thread as the opening context. Set the event to request shutdown and
+leave the context to release the writer and remove its socket. The
+monitor runs independently and keeps monitoring-only as its default.
+Real firewall enforcement and real Telegram delivery remain unavailable.
+
+The service requires an unprivileged Linux account, two distinct
+configured non-root UIDs, and separate trusted runtime and private
+journal directories. The fixed filesystem endpoint is
+`mock-response.sock` with mode `0660`. Assign access through the
+runtime directory and its trusted group when needed. The service uses
+Linux `SO_PEERCRED` to obtain the peer PID, UID and GID and maps the UID
+to one role. Clients should verify the expected service UID on their
+connected socket, especially before sending approval. A permitted UID
+or a process given its connected descriptor can exercise that role.
+The listener uses only filesystem Unix sockets. Startup refuses
+occupied paths, including stale socket nodes and symlinks. Review a
+stale node and confirm its service has stopped before removing it.
+Cleanup checks the inode and preserves a replacement at the same path.
+
+Protocol version 1 uses one frame per connection. Each frame has a
+four-byte unsigned big-endian byte count followed by a UTF-8 JSON object.
+The client sends one request and shuts down its write side to delimit it.
+Requests are capped at 4 KiB and replies at 2 KiB. Duplicate keys, nested
+objects, arrays, extra fields, and trailing data are rejected. Each
+request includes `version`, `operation`, `action_id` (32 lowercase
+hex digits), and `request_id` in the form `operation:action_id`.
+
+| Operation | Role | Purpose |
+| --- | --- | --- |
+| `propose` | Monitor | Register a bounded eligible candidate for operator review. |
+| `inspect` | Operator | Read the exact action and its current status by ID. |
+| `approve` | Operator | Approve the exact pending action for one fake admission. |
+| `status` | Monitor or operator | Read the minimized current status of one action. |
+| `reconcile` | Operator | Resolve pending evidence by exact synthetic readback. |
+| `rollback` | Operator | Remove a verified synthetic entry for one action. |
+
+`propose` and `approve` additionally require `target` (a canonical bare
+IPv4 or IPv6 address), `decision_id` (a positive signed 64-bit reference),
+`policy_version` (currently `1`), `issued_at` (UTC in the form
+`YYYY-MM-DDTHH:MM:SS.ffffff+00:00`), `lifetime_seconds` (1 to 300),
+`scope` (`cybekon-insight-mock`), `source` (`openssh`), and
+`decision` (`simulation_eligible`). The source and decision are advisory.
+Trusted local settings must explicitly enable simulation and attest the
+local SSH source. The operator reviews the action independently and
+submits the same action fields and original issue time. The executor
+checks protected addresses and admits the action less than 60 seconds
+after issue and before expiry. The grant's single-use identity is the
+action ID within the configured journal generation. The service issues
+and consumes the grant with the durable intent. The snapshot retains
+the grant and action. UID authentication happens on the connection.
+Forensic operator UID attribution requires a separate durable contract.
+
+Replies carry `mock_only: true`, with a mock status or sanitized error.
+Echoed identifiers refer to the request. An equivalent existing action
+may appear as `related_action_id`. `mock_proposed` acknowledges an
+in-memory proposal. `mock_applied` means the journal and exact synthetic
+readback support the mock outcome. If a reply is lost, look up the exact
+action with `status` and use operator `reconcile` for pending state.
+The service can admit a complete frame after the client disconnects.
+An incomplete frame has no effect. Repeating approval for an admitted
+action provides its current status without reissuing a grant or changing
+the deadline. Unapproved proposals are discarded on restart.
+
+The endpoint retains up to 16 pending proposals and handles one accepted
+connection and one mock mutation at a time, with a listen backlog of four.
+An absolute one-second budget from accept covers frame reads, dispatch,
+and reply. Expiration after durable intent leaves pending evidence.
+Storage flushes run synchronously and may outlast that budget. If a fake
+mutation has already occurred, the service still attempts to record its
+outcome. Shutdown can wait for the in-flight socket or storage operation.
+The mock shares one queue across roles. Sustained local contention can
+delay operator access.
+
+Unprivileged Linux tests verify real peer credentials and exercise role
+separation with injected identities. Dedicated account and filesystem
+isolation, operator access under contention, service supervision, and
+host-level durability remain deployment requirements.
+
 A future isolated Linux executor requires independent authorization
 and validation, dedicated product-owned state, bounded operations,
 exact readback, verified rollback, and kernel-managed expiry. It also
-requires role-scoped IPC, verified service identity, and tested
+requires deployment validation of role-scoped IPC and service identity plus tested
 recovery across host restart and power loss. Actual firewall enforcement
 remains unavailable.
 

@@ -51,6 +51,7 @@ dist/
 mock-response.snapshot.json
 mock-response.snapshot.tmp
 mock-response.snapshot.lock
+mock-response.sock
 
 # Operating system files
 .DS_Store

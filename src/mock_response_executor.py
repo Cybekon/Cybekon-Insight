@@ -1,4 +1,6 @@
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -128,18 +130,44 @@ class MockExecutor:
     def snapshot(self) -> tuple[MockEntry, ...]:
         return tuple(self._entries)
 
+    def action_refusal(self, action: MockAction, now: datetime) -> str | None:
+        """Check action freshness and the executor's own address protections."""
+        try:
+            action = canonical_mock_action(action)
+        except ValueError:
+            return "invalid_action"
+        return self._action_refusal(action, now)
+
+    def _action_refusal(self, action: MockAction, now: datetime) -> str | None:
+        if not is_utc(now) or not (
+            action.issued_at <= now < action.expires_at and now - action.issued_at < MAX_MOCK_REQUEST_AGE
+        ):
+            return "stale_action"
+        if is_protected_address(ip_address(action.target), self._protected_networks):
+            return "protected_target"
+        return None
+
+    @contextmanager
+    def one_use_permit(self, permit: MockPermit) -> Iterator[None]:
+        """Make a service-issued permit available for a single lifecycle call."""
+        action_id = permit.action.action_id
+        if action_id in self._permits or len(self._permits) >= MAX_MOCK_RECORDS:
+            raise ValueError("Mock executor permit capacity or identity conflict.")
+        self._permits[action_id] = permit
+        try:
+            yield
+        finally:
+            del self._permits[action_id]
+
     def authorize(self, action: MockAction, now: datetime) -> tuple[MockPermit | None, str | None]:
-        """Return the exact fixture grant and a sanitized refusal when applicable."""
+        """Return the exact grant and a sanitized refusal when applicable."""
         try:
             action = canonical_mock_action(action)
         except ValueError:
             return None, "invalid_action"
-        if not is_utc(now) or not (
-            action.issued_at <= now < action.expires_at and now - action.issued_at < MAX_MOCK_REQUEST_AGE
-        ):
-            return None, "stale_action"
-        if is_protected_address(ip_address(action.target), self._protected_networks):
-            return None, "protected_target"
+        refusal = self._action_refusal(action, now)
+        if refusal is not None:
+            return None, refusal
         permit = self._permits.get(action.action_id)
         if permit is None or not valid_mock_permit(permit, action, now):
             return None, "mock_permission_missing"
