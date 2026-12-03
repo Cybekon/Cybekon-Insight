@@ -652,10 +652,14 @@ The existing monitor continues to run independently.
 | Operation | Structured contract |
 | --- | --- |
 | Observe | Read both expected timeout sets in the fixed `inet cybekon_insight` table. Each reply must identify the synthetic generation and scope instance, with one complete set for each address family. |
-| Add | Build one element operation for a canonical host address in the matching set. Require a confirmed pending admission, a fresh exact permit, an approved policy version, and a protected-address check. Project a whole-second timeout rounded down from the original deadline. |
+| Add | Build one exclusive `create` element projection for a canonical host address in the matching set. Require a confirmed pending admission, a fresh exact permit, an approved policy version, and a protected-address check. Project a whole-second timeout rounded down from the original deadline. |
 | Remove | Build one element deletion for an exact, currently observed member after recording pending removal. Match the action, target, ownership marker and original deadline first. Keep unrelated inventory outside the scope. |
 
 The candidate projection uses the documented JSON set and element forms.
+The reviewed nftables 1.0.9 source uses an exclusive insertion flag for
+`create`. Verify duplicate behavior on the target package and kernel.
+[nftables 1.0.9 source](https://netfilter.org/projects/nftables/files/nftables-1.0.9.tar.xz)
+
 The [synthetic observation fixture](tests/fixtures/synthetic_nftables_observation.json)
 is hand-authored and adds a synthetic metadata envelope. The parser
 expects this exact shape and bounds observations to 16 KiB, eight nesting

@@ -82,7 +82,7 @@ def test_fixture_uses_exact_ipv4_and_ipv6_set_members_and_scope():
 @pytest.mark.parametrize(
     ("target", "name"), [("192.0.2.12", "ssh_ipv4"), ("2001:db8::2", "ssh_ipv6")],
 )
-def test_projection_contains_one_scoped_operation_and_a_rounded_down_timeout(target, name):
+def test_projection_contains_one_exclusive_creation_and_a_rounded_down_timeout(target, name):
     item = action(1, target=target)
     clock = at(1.25).utc
     empty = parse_observation(SyntheticFirewall(SCOPE).observe(clock), SCOPE, clock)
@@ -90,7 +90,8 @@ def test_projection_contains_one_scoped_operation_and_a_rounded_down_timeout(tar
     assert mutation.kind is MutationKind.ADD and mutation.timeout_seconds == 118
     commands = json.loads(mutation.nft_json())["nftables"]
     assert len(commands) == 1
-    element = commands[0]["add"]["element"]
+    assert commands[0].keys() == {"create"}
+    element = commands[0]["create"]["element"]
     assert element["family"] == "inet" and element["table"] == "cybekon_insight"
     assert element["name"] == name and element["elem"]["elem"]["val"] == target
     assert element["elem"]["elem"]["timeout"] == 118
@@ -99,6 +100,21 @@ def test_projection_contains_one_scoped_operation_and_a_rounded_down_timeout(tar
         replace(mutation, kind="flush")
     assert parse_receipt(receipt_bytes(mutation, True), mutation) is True
     assert parse_receipt(receipt_bytes(mutation, False), mutation) is False
+
+
+def test_native_creation_projection_carries_no_synthetic_comparison_fields():
+    empty = parse_observation(SyntheticFirewall(SCOPE).observe(NOW), SCOPE, NOW)
+    record = pending(action(1))
+    first = build_mutation(record, empty, NOW)
+    changed = replace(empty, scope=replace(SCOPE, instance="e" * 32), revision=1)
+    second = build_mutation(record, changed, NOW)
+
+    assert first.scope != second.scope
+    assert first.expected_revision != second.expected_revision
+    assert first.nft_json() == second.nft_json()
+    assert json.loads(receipt_bytes(second, True))["operation"] == "add"
+    with pytest.raises(FirewallJsonError, match="Unverified synthetic mutation receipt"):
+        parse_receipt(receipt_bytes(first, True), second)
 
 
 def test_rollback_projection_contains_only_the_exact_member_key():

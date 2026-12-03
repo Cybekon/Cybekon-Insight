@@ -268,11 +268,14 @@ class FirewallMutation:
         """Project one candidate operation without its synthetic comparison guard."""
         name, _ = ADDRESS_SETS[ip_address(self.entry.target).version]
         element: str | dict = self.entry.target
+        verb = self.kind.value
         if self.kind is MutationKind.ADD:
+            # The reviewed nftables JSON create path requests exclusive insertion.
+            verb = "create"
             element = {"elem": {
                 "val": self.entry.target, "timeout": self.timeout_seconds, "comment": element_comment(self.entry),
             }}
-        return json_bytes({"nftables": [{self.kind.value: {
+        return json_bytes({"nftables": [{verb: {
             "element": {"family": FAMILY, "table": TABLE, "name": name, "elem": element},
         }}]})
 
