@@ -98,6 +98,86 @@ relative to the working directory. Use a working directory with access
 restricted to the monitoring account. The database contains original matching
 record text and the local checkpoint.
 
+## Local management API
+
+The installed `cybekon-api` command runs separately from the monitor as
+an unprivileged Linux process. It listens only on IPv4 loopback at
+`127.0.0.1:8765` by default. Choose another local port with `--port`
+(1024–65535). Start it explicitly after the monitor has created state.
+
+Create a dedicated directory owned by the account running the API and
+keep it private. Generate one random bearer token and keep it out of
+shell tracing, process arguments and URLs:
+
+```bash
+operator_dir="$HOME/.config/cybekon-insight/operator"
+mkdir -p -m 700 "$operator_dir"
+(umask 077; set -C; python3 -c 'import secrets; print(secrets.token_hex(32))' > "$operator_dir/token")
+"$app_bin/cybekon-api" --state-dir "$state_dir" --credential-file "$operator_dir/token"
+```
+
+Both paths must be absolute. The token must contain 64 lowercase hex
+digits with an optional newline. The API requires a regular, singly
+linked token file owned by the API account, mode 0600 or 0400, in its
+private directory. Keep parent directories trusted. To rotate the token,
+stop the API, replace the file with a freshly generated private file, and
+restart it. The prior token remains valid until the old process stops.
+
+Every endpoint requires `Authorization: Bearer …`. For example, with
+shell tracing disabled, pass the header to curl through standard input:
+
+```bash
+{ printf 'Authorization: Bearer '; cat "$operator_dir/token"; } |
+  curl --noproxy '*' --header @- http://127.0.0.1:8765/api/v1/health
+```
+
+| GET endpoint | Response |
+| --- | --- |
+| `/api/v1/overview` | `latest_observation`, `latest_decision` and `latest_notification`. Each is the highest-ID retained record or null. |
+| `/api/v1/observations` | Observation ID, ingestion time, rule, rule family, source address and log source. |
+| `/api/v1/decisions` | Observation ID, decision time, source address, rule family, threshold context, mode, decision, reason and simulation outcome. |
+| `/api/v1/notifications` | Intent and observation IDs, rule family, delivery state, attempt count, timestamps and a known failure category when applicable. |
+| `/api/v1/health` | Readable database and schema version. Monitor liveness is unknown. Live provider health and firewall enforcement are unavailable. |
+
+List responses contain `items` and `next_before_id`. Rows are ordered by
+descending ID (`observation_id` for decisions). Use `limit` from 1 to 50
+(default 25), and pass the previous `next_before_id` as `before_id` to
+continue with the same filters. Filter lists by `rule_family`, decision
+history by `outcome`, and notifications by `state`. Values use the stored
+rule-family and outcome codes. A filtered page examines at most 200
+rows plus one lookahead, so it may be empty and still have a continuation.
+Null means the end of the currently retained records.
+Pages reflect separate snapshots. Inserts and retention can change
+the view between requests. Time-range scans and aggregate queries are
+outside this contract.
+
+The API uses an existing schema 5 database in rollback-journal mode.
+Each request opens a short read-only, query-only connection. Keep the
+state directory and its parents trusted, and keep the monitor as the
+database writer. The API neither migrates state nor reads response
+recovery snapshots. Raw log lines, private paths, credentials and
+executor grants are outside the response fields. Source addresses are
+sensitive. A simulated decision records no real firewall effect, and
+provider acceptance is a historical outcome, not proof of human receipt.
+
+The listener requires the exact loopback Host, rejects a differing
+Origin and forwarded headers, and enables no CORS. It closes the
+connection after one request, sends non-cacheable JSON and writes no
+request access log. It serves one connection at a time with a small
+listen backlog. Limits are 8 KiB and 32 fields per header block, about
+two seconds to receive it, 32 KiB of response JSON, a 50 ms SQLite busy
+timeout and a cooperative 100 ms query budget. Filesystem operations
+can exceed that budget. An inaccessible or busy database returns 503.
+Stop the API with Ctrl+C or Linux SIGTERM. Monitoring continues separately.
+
+Loopback HTTP has no transport encryption and local processes can reach
+the listener. Use it on a trusted host with trusted local accounts.
+Remote access, TLS and service-identity confinement require separate
+review. A future same-origin dashboard needs a short-lived browser
+session with origin and CSRF controls. Keep the long-lived operator
+token out of browser storage. The current API accepts bearer credentials
+only.
+
 ## Operational states
 
 - **Initializing** means the configuration passed validation and local state

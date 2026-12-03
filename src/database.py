@@ -96,10 +96,12 @@ def _columns(connection: sqlite3.Connection, table: str) -> dict[str, tuple[str,
     return {row[1]: (row[2].upper(), row[5]) for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
-def _upgrade_schema(connection: sqlite3.Connection) -> None:
+def _upgrade_schema(connection: sqlite3.Connection, *, allow_migration: bool = True) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
         raise StorageSchemaError(f"Unsupported SQLite schema version {version}.")
+    if not allow_migration and version != SCHEMA_VERSION:
+        raise StorageSchemaError("The reader requires the current state schema.")
     tables = {
         row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
@@ -143,6 +145,10 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
     prepare_response_schema(connection, create=version < 5)
     if version < SCHEMA_VERSION:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def validate_current_schema(connection: sqlite3.Connection) -> None:
+    _upgrade_schema(connection, allow_migration=False)
 
 
 def _upgrade_legacy_observations(

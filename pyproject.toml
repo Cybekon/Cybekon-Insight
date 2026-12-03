@@ -24,6 +24,7 @@ Repository = "https://github.com/Cybekon/Cybekon-Insight"
 cybekon-monitor = "cybekon_insight.monitor_cli:run_cli"
 cybekon-delivery = "cybekon_insight.delivery_service:main"
 cybekon-notifications = "cybekon_insight.notification_control:main"
+cybekon-api = "cybekon_insight.management_api:main"
 
 [tool.setuptools]
 packages = ["cybekon_insight"]
