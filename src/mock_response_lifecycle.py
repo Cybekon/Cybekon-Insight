@@ -226,7 +226,11 @@ class MockResponseLifecycle:
         return tuple(unexpected)
 
     def _requires_reconciliation(self, records: tuple[MockRecord, ...]) -> bool:
-        return bool(self.unexpected_owned()) or any(
+        try:
+            unexpected = self.unexpected_owned()
+        except OSError:
+            return True
+        return bool(unexpected) or any(
             not record.terminal and (
                 record.status is not MockStatus.APPLIED or self._inspect(record.action) is not MockMatch.EXACT
             )
@@ -251,8 +255,11 @@ class MockResponseLifecycle:
         action_id = record.action.action_id
         if record.terminal:
             # A different action can use this target after the prior action is terminal.
-            if not any(entry.action_id == action_id for entry in self._executor.snapshot()):
-                return MockResult(record.status, action_id, reason)
+            try:
+                if not any(entry.action_id == action_id for entry in self._executor.snapshot()):
+                    return MockResult(record.status, action_id, reason)
+            except OSError:
+                pass
         elif record.status is MockStatus.APPLIED and self._inspect(record.action) is MockMatch.EXACT:
             return MockResult(record.status, action_id, reason)
         return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
@@ -267,7 +274,11 @@ class MockResponseLifecycle:
         return self._existing(record)
 
     def _missing(self, action_id: str) -> MockResult:
-        if any(entry.action_id == action_id for entry in self.unexpected_owned()):
+        try:
+            unexpected = self.unexpected_owned()
+        except OSError:
+            return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
+        if any(entry.action_id == action_id for entry in unexpected):
             return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "untracked_owned_state")
         if self._journal.retired(action_id):
             return MockResult(MockStatus.RETIRED, action_id)
@@ -376,7 +387,12 @@ class MockResponseLifecycle:
     def _remove(self, record: MockRecord, outcome: MockStatus) -> MockResult:
         action = record.action
         action_id = action.action_id
-        if self._inspect(action) is not MockMatch.EXACT:
+        observed = self._inspect(action)
+        already_expired = (
+            observed is MockMatch.ABSENT and outcome is MockStatus.EXPIRED
+            and self._executor.observes_autonomous_expiry
+        )
+        if observed is not MockMatch.EXACT and not already_expired:
             return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
         if not self._mutation_window_open():
             return MockResult(MockStatus.WITHHELD, action_id, "processing_deadline")
@@ -389,6 +405,10 @@ class MockResponseLifecycle:
             return result
         if not self._mutation_window_open():
             return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "processing_deadline")
+        if already_expired:
+            if self._inspect(action) is MockMatch.ABSENT:
+                return self._finish(pending, outcome)
+            return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "owned_state_unconfirmed")
         try:
             accepted = self._executor.remove(action)
         except OSError:

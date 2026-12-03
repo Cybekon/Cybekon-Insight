@@ -1,5 +1,5 @@
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -117,8 +117,24 @@ class MockMatch(str, Enum):
     UNKNOWN = "unknown"
 
 
+def match_mock_entries(entries: Sequence[MockEntry], action: MockAction) -> MockMatch:
+    expected = MockEntry.expected(canonical_mock_action(action))
+    matches = [
+        entry for entry in entries if (
+            entry.action_id == expected.action_id or _literal_address(entry.target) == expected.target
+        )
+    ]
+    if not matches:
+        return MockMatch.ABSENT
+    if len(matches) == 1 and matches[0] == expected and is_utc(matches[0].expires_at):
+        return MockMatch.EXACT
+    return MockMatch.CONFLICT
+
+
 class MockExecutor:
     """Deterministic, in-memory executor with independently supplied fixture permits."""
+
+    observes_autonomous_expiry = False
 
     def __init__(
         self,
@@ -193,17 +209,7 @@ class MockExecutor:
         return self.authorize(action, now)[1]
 
     def inspect(self, action: MockAction) -> MockMatch:
-        expected = MockEntry.expected(canonical_mock_action(action))
-        matches = [
-            entry for entry in self._entries if (
-                entry.action_id == expected.action_id or _literal_address(entry.target) == expected.target
-            )
-        ]
-        if not matches:
-            return MockMatch.ABSENT
-        if len(matches) == 1 and matches[0] == expected and is_utc(matches[0].expires_at):
-            return MockMatch.EXACT
-        return MockMatch.CONFLICT
+        return match_mock_entries(self._entries, action)
 
     def apply(self, action: MockAction, now: datetime) -> bool:
         if self.refusal(action, now) is not None:

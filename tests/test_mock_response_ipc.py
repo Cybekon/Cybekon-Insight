@@ -271,7 +271,9 @@ def exchange(path, body=None, *, wire=None, version=1):
 
 
 @contextmanager
-def listening(dirs, *, initialize=True, entries=(UNRELATED,), policy=POLICY, roles=None, ordered=False):
+def listening(
+    dirs, *, initialize=True, entries=(UNRELATED,), policy=POLICY, roles=None, ordered=False, synthetic_firewall=None,
+):
     runtime, state = dirs
     if roles is None:
         roles = (os.geteuid(), os.geteuid() + 1)
@@ -280,7 +282,8 @@ def listening(dirs, *, initialize=True, entries=(UNRELATED,), policy=POLICY, rol
     def open_and_serve():
         with ipc.open_mock_ipc(
             runtime, state, GENERATION, monitor_uid=roles[0], operator_uid=roles[1],
-            policy=policy, entries=entries, initialize=initialize, ordered=ordered,
+            policy=policy, entries=entries if synthetic_firewall is None else (), initialize=initialize,
+            ordered=ordered, synthetic_firewall=synthetic_firewall,
         ) as service:
             ready.set()
             service.serve(stop)

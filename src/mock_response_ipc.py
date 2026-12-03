@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, get_ident
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from src.mock_response_executor import (
     LEGACY_ACTION_ID, MAX_MOCK_REQUEST_AGE, MOCK_SCOPE, ORDERED_ACTION_ID, MockAction, MockEntry, MockExecutor, MockPermit,
@@ -23,6 +24,9 @@ from src.mock_response_lifecycle import (
 )
 from src.mock_response_snapshot import open_mock_journal
 from src.response_policy import Attribution, DecisionReason, ResponseDecision, ResponseMode, ResponsePolicy
+
+if TYPE_CHECKING:
+    from src.synthetic_firewall import SyntheticFirewall
 
 
 PROTOCOL_VERSION = 1
@@ -452,6 +456,7 @@ def open_mock_ipc(
     runtime_directory: Path, state_directory: Path, generation: str, *,
     monitor_uid: int, operator_uid: int, policy: ResponsePolicy = ResponsePolicy(),
     entries: tuple[MockEntry, ...] = (), initialize: bool = False, ordered: bool = False,
+    synthetic_firewall: "SyntheticFirewall | None" = None,
 ) -> Iterator[_Service]:
     """Open the standalone Linux mock endpoint and its exclusive recovery journal."""
     if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
@@ -464,14 +469,26 @@ def open_mock_ipc(
         or monitor_uid == operator_uid
     ):
         raise MockIpcError("Mock IPC requires distinct unprivileged role UIDs.")
+    if synthetic_firewall is not None and (not ordered or entries):
+        raise MockIpcError("A structured fixture requires ordered mock IPC and owns its inventory.")
     try:
         runtime_info = _trusted_directory(runtime_directory, service_uid)
         state_info = _trusted_directory(state_directory, service_uid)
         if os.path.samestat(runtime_info, state_info):
             raise MockIpcError("Mock IPC requires separate runtime and recovery directories.")
-        executor = MockExecutor(entries=entries, protected_networks=policy.protected_networks)
+        if synthetic_firewall is None:
+            executor = MockExecutor(entries=entries, protected_networks=policy.protected_networks)
+        else:
+            from src.synthetic_firewall import StructuredMockExecutor, SyntheticFirewall
+
+            if not isinstance(synthetic_firewall, SyntheticFirewall) or synthetic_firewall.scope.generation != generation:
+                raise MockIpcError("Structured fixture does not match the journal generation.")
         with _listener_at(runtime_directory, runtime_info) as listener:
             with open_mock_journal(state_directory, generation, initialize=initialize, ordered=ordered) as journal:
+                if synthetic_firewall is not None:
+                    executor = StructuredMockExecutor(
+                        journal, synthetic_firewall, protected_networks=policy.protected_networks, clock=lambda: _clock().utc,
+                    )
                 yield _Service(listener, journal, executor, policy, monitor_uid, operator_uid)
     except MockIpcError:
         raise

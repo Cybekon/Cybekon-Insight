@@ -1,0 +1,27 @@
+# Synthetic executor deployment review example.
+# This file has no execution target or install section.
+[Unit]
+Description=Cybekon Insight response executor deployment review
+
+[Service]
+Type=exec
+# Dedicated non-root identities and an executable require deployment review.
+# User=cybekon-response
+# Group=cybekon-response-ipc
+# RuntimeDirectory=cybekon-response
+# StateDirectory=cybekon-response
+RuntimeDirectoryMode=0750
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+KillMode=control-group
+TimeoutStartSec=10s
+TimeoutStopSec=5s

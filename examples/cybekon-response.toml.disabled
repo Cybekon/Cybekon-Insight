@@ -1,0 +1,22 @@
+# Illustrative fields for deployment review. No shipped loader reads this file.
+mode = "synthetic-only"
+activation = false
+snapshot_version = 2
+protocol_version = 2
+runtime_directory = "/run/cybekon-response"
+state_directory = "/var/lib/cybekon-response"
+socket_filename = "mock-response.sock"
+socket_mode = "0660"
+
+[identities]
+# These are example names, not resolved system accounts.
+service = "cybekon-response"
+monitor = "cybekon-monitor"
+operator = "cybekon-operator"
+socket_group = "cybekon-response-ipc"
+
+[candidate_scope]
+family = "inet"
+table = "cybekon_insight"
+ipv4_timeout_set = "ssh_ipv4"
+ipv6_timeout_set = "ssh_ipv6"

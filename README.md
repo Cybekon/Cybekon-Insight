@@ -641,6 +641,83 @@ requires deployment validation of role-scoped IPC and service identity plus test
 recovery across host restart and power loss. Actual firewall enforcement
 remains unavailable.
 
+#### Structured synthetic firewall adapter
+
+The optional `SyntheticFirewall` fixture exercises ordered mock IPC and
+the version 2 recovery lifecycle. A Python test harness can pass it to
+`open_mock_ipc(..., ordered=True, synthetic_firewall=fixture)`. It uses
+fixed, independently testable read, add and remove representations.
+The existing monitor continues to run independently.
+
+| Operation | Structured contract |
+| --- | --- |
+| Observe | Read both expected timeout sets in the fixed `inet cybekon_insight` table. Each reply must identify the synthetic generation and scope instance, with one complete set for each address family. |
+| Add | Build one element operation for a canonical host address in the matching set. Require a confirmed pending admission, a fresh exact permit, an approved policy version, and a protected-address check. Project a whole-second timeout rounded down from the original deadline. |
+| Remove | Build one element deletion for an exact, currently observed member after recording pending removal. Match the action, target, ownership marker and original deadline first. Keep unrelated inventory outside the scope. |
+
+The candidate projection uses the documented JSON set and element forms.
+The [synthetic observation fixture](tests/fixtures/synthetic_nftables_observation.json)
+is hand-authored and adds a synthetic metadata envelope. The parser
+expects this exact shape and bounds observations to 16 KiB, eight nesting
+levels and 64 combined members. It rejects missing sets, unknown fields,
+conflicting members and invalid remaining lifetimes. The fixture treats
+element timeout and remaining lifetime as whole seconds, and ties them to
+the original UTC deadline. Confirm the units, rounding and output shape
+on the supported nftables version before using them on a host.
+[libnftables JSON schema](https://manpages.debian.org/bookworm/libnftables1/libnftables-json.5.en.html)
+
+The fixture uses the element comment for an action and deadline marker.
+The scope instance and comparison revision are synthetic metadata.
+Comments may round-trip through nftables and can be copied by another
+capable writer. Kernel ownership and topology require independent
+verification. The fake transport checks the expected revision at mutation.
+A real transaction can group mutations atomically while a separate
+inspection and mutation can still race. Future deployment requires
+exclusive management of the owned scope plus exact topology, coexistence
+and readback tests. [nftables manual](https://netfilter.org/projects/nftables/manpage.html) · [Atomic rule replacement](https://wiki.nftables.org/wiki-nftables/index.php/Atomic_rule_replacement)
+
+A receipt only acknowledges submission. The lifecycle commits a mock
+outcome after independent readback. A missing or malformed receipt,
+failed readback or unconfirmed outcome write leaves recovery pending.
+Reconcile from the current fixture state before further effects. A
+missing historical member is never recreated. The fixture models timeout
+expiry at observation and verifies absence after the original deadline
+without sending a removal. The relative timeout can end the simulated
+effect earlier. Actual autonomous expiry and packet enforcement require
+isolated host testing. [nftables element timeouts](https://wiki.nftables.org/wiki-nftables/index.php/Element_timeouts)
+
+The optional worker launches one fixed Python receipt child. Its input
+and shared result buffer are each bounded to 512 bytes. The parent
+reads the result after child exit and uses a monotonic deadline,
+with a default of one second and a maximum configurable five seconds.
+Cleanup keeps an unconfirmed handle and blocks replacement. Native
+process startup, cleanup and synchronous snapshot writes can extend
+lifecycle latency. Operator access under contention remains unverified.
+
+#### Response executor deployment review
+
+The disabled [service example](examples/cybekon-response.service.disabled)
+and [configuration example](examples/cybekon-response.toml.disabled)
+document the proposed boundaries. The service example has no execution
+target, install section or capability grants. The configuration is
+illustrative and the application has no loader for it.
+
+The future executor needs a dedicated non-root identity, separate
+monitor and operator UIDs, a protected executable and import path, and
+private state separate from its group-accessible Unix socket directory.
+The monitor's SQLite database, logs and notification credentials stay
+outside the executor's service boundary. Package the approved entry
+point reproducibly, verify the exact artifact and dependencies, and
+test startup, shutdown, ownership and recovery with the actual service
+configuration. Review the minimum network namespace access separately.
+`CAP_NET_ADMIN` covers resources beyond a product-owned table.
+
+Live response remains gated on trusted evidence, restore and host
+power-loss handling, service and filesystem isolation, operator
+accessibility, exclusive firewall ownership, management reachability,
+autonomous expiry, IPv4 and IPv6 packet behavior, and scoped rollback.
+Real firewall enforcement and real Telegram delivery remain unavailable.
+
 ## Legacy notification credentials
 
 Older versions could include a configured bot token in notification error

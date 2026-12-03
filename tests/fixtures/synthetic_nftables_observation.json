@@ -1,0 +1,45 @@
+{
+  "synthetic": {
+    "version": 1,
+    "generation": "11111111111111111111111111111111",
+    "instance": "dddddddddddddddddddddddddddddddd",
+    "revision": 8,
+    "observed_at": "2026-12-04T12:00:00.000000+00:00"
+  },
+  "nftables": [
+    {
+      "set": {
+        "family": "inet",
+        "table": "cybekon_insight",
+        "name": "ssh_ipv4",
+        "type": "ipv4_addr",
+        "flags": ["timeout"],
+        "elem": [
+          {"elem": {
+            "val": "192.0.2.12",
+            "comment": "cybekon-mock|11111111111111111111111111111111.0000000000000001|2026-12-04T12:02:00.000000+00:00",
+            "timeout": 120,
+            "expires": 120
+          }}
+        ]
+      }
+    },
+    {
+      "set": {
+        "family": "inet",
+        "table": "cybekon_insight",
+        "name": "ssh_ipv6",
+        "type": "ipv6_addr",
+        "flags": ["timeout"],
+        "elem": [
+          {"elem": {
+            "val": "2001:db8::2",
+            "comment": "cybekon-mock|11111111111111111111111111111111.0000000000000002|2026-12-04T12:01:00.000000+00:00",
+            "timeout": 60,
+            "expires": 60
+          }}
+        ]
+      }
+    }
+  ]
+}
