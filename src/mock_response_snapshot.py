@@ -1,22 +1,27 @@
 import json
 import os
-import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from threading import get_ident
 
 from src.delivery_lock import DeliveryBusyError, DeliveryLockError, delivery_lock
-from src.mock_response_executor import MAX_MOCK_RECORDS, MockAction, MockPermit, is_utc
-from src.mock_response_lifecycle import MockJournal, MockRecord, MockStatus, validate_mock_record
+from src.mock_response_executor import (
+    LEGACY_ACTION_ID, MAX_MOCK_DECISION_ID, MAX_MOCK_RECORDS, MAX_MOCK_REQUEST_AGE, ORDERED_ACTION_ID,
+    MockAction, MockMatch, MockPermit, canonical_mock_action, is_utc, ordered_action_id,
+)
+from src.mock_response_lifecycle import MAX_PENDING_PROPOSALS, MockJournal, MockRecord, MockStatus, validate_mock_record
 from src.response_policy import POLICY_VERSION
 
 
-SNAPSHOT_VERSION = 1
+LEGACY_SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 MAX_SNAPSHOT_BYTES = 128 * 1024
+MAX_COMPACTION_BATCH = 16
 SNAPSHOT_NAME = "mock-response.snapshot.json"
 TEMP_NAME = "mock-response.snapshot.tmp"
 LOCK_NAME = "mock-response.snapshot.lock"
@@ -24,6 +29,13 @@ LOCK_NAME = "mock-response.snapshot.lock"
 
 class MockSnapshotError(OSError):
     """Local mock recovery state is unavailable or cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class _ReplayState:
+    reserved_through: int = 0
+    clock_floor: datetime | None = None
+    legacy_ids: tuple[str, ...] = ()
 
 
 def _json_bytes(value: object) -> bytes:
@@ -130,27 +142,71 @@ def _validate_records(records: tuple[MockRecord, ...]) -> None:
         latest_admission = record.admitted_at
 
 
-def _encode_snapshot(generation: str, records: tuple[MockRecord, ...]) -> bytes:
+def _validate_replay(
+    replay: _ReplayState | None, records: tuple[MockRecord, ...], generation: str,
+) -> None:
+    if replay is None:
+        if any(LEGACY_ACTION_ID.fullmatch(record.action.action_id) is None for record in records):
+            raise ValueError("Invalid legacy snapshot identity.")
+        return
+    if (
+        type(replay.reserved_through) is not int
+        or not len(replay.legacy_ids) <= replay.reserved_through <= MAX_MOCK_DECISION_ID
+        or len(replay.legacy_ids) > MAX_MOCK_RECORDS
+        or any(not isinstance(value, str) or not LEGACY_ACTION_ID.fullmatch(value) for value in replay.legacy_ids)
+        or tuple(sorted(set(replay.legacy_ids))) != replay.legacy_ids
+        or (replay.reserved_through == 0) != (replay.clock_floor is None)
+    ):
+        raise ValueError("Invalid snapshot replay state.")
+    for record in records:
+        action = record.action
+        if (
+            replay.clock_floor is None or replay.clock_floor < record.updated_at
+            or action.decision_id > replay.reserved_through
+            or (
+                action.action_id not in replay.legacy_ids
+                and action.action_id != ordered_action_id(generation, action.decision_id)
+            )
+        ):
+            raise ValueError("Mock record is outside the snapshot replay state.")
+
+
+def _encode_snapshot(
+    generation: str, records: tuple[MockRecord, ...], replay: _ReplayState | None,
+) -> bytes:
     _validate_records(records)
+    _validate_replay(replay, records, generation)
     payload = {
-        "version": SNAPSHOT_VERSION, "generation": generation, "policy_version": POLICY_VERSION,
+        "version": SNAPSHOT_VERSION if replay is not None else LEGACY_SNAPSHOT_VERSION,
+        "generation": generation, "policy_version": POLICY_VERSION,
         "records": [_encode_record(record) for record in records],
     }
+    if replay is not None:
+        payload["replay"] = {
+            "reserved_through": replay.reserved_through,
+            "clock_floor": _utc_text(replay.clock_floor) if replay.clock_floor is not None else None,
+            "legacy_ids": list(replay.legacy_ids),
+        }
     image = _json_bytes({"payload": payload, "sha256": sha256(_json_bytes(payload)).hexdigest()})
     if len(image) > MAX_SNAPSHOT_BYTES:
         raise ValueError("Mock snapshot size exceeded.")
     return image
 
 
-def _decode_snapshot(image: bytes, generation: str) -> tuple[MockRecord, ...]:
+def _decode_snapshot(
+    image: bytes, generation: str, version: int,
+) -> tuple[tuple[MockRecord, ...], _ReplayState | None]:
     try:
         envelope = _fields(json.loads(
             image.decode("utf-8"), object_pairs_hook=_strict_object, parse_int=_bounded_int,
             parse_float=_reject_number, parse_constant=_reject_number,
         ), "payload", "sha256")
-        payload = _fields(envelope["payload"], "version", "generation", "policy_version", "records")
+        keys = ("version", "generation", "policy_version", "records")
+        if version == SNAPSHOT_VERSION:
+            keys += ("replay",)
+        payload = _fields(envelope["payload"], *keys)
         if (
-            type(payload["version"]) is not int or payload["version"] != SNAPSHOT_VERSION
+            type(payload["version"]) is not int or payload["version"] != version
             or type(payload["policy_version"]) is not int or payload["policy_version"] != POLICY_VERSION
         ):
             raise MockSnapshotError("Unsupported mock snapshot version.")
@@ -163,7 +219,18 @@ def _decode_snapshot(image: bytes, generation: str) -> tuple[MockRecord, ...]:
             raise ValueError("Invalid mock snapshot size.")
         records = tuple(_decode_record(row) for row in rows)
         _validate_records(records)
-        return records
+        replay = None
+        if version == SNAPSHOT_VERSION:
+            fields = _fields(payload["replay"], "reserved_through", "clock_floor", "legacy_ids")
+            legacy = fields["legacy_ids"]
+            if not isinstance(legacy, list) or len(legacy) > MAX_MOCK_RECORDS:
+                raise ValueError("Invalid legacy identity list.")
+            floor = fields["clock_floor"]
+            replay = _ReplayState(
+                fields["reserved_through"], _utc_value(floor) if floor is not None else None, tuple(legacy),
+            )
+        _validate_replay(replay, records, generation)
+        return records, replay
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise MockSnapshotError("Malformed or inconsistent mock snapshot.") from None
 
@@ -235,7 +302,10 @@ def _replace_image(directory: Path, expected: os.stat_result, image: bytes) -> N
 
 
 class _DurableMockJournal(MockJournal):
-    def __init__(self, directory: Path, expected: os.stat_result, generation: str, *, initialize: bool):
+    def __init__(
+        self, directory: Path, expected: os.stat_result, generation: str, *,
+        initialize: bool, ordered: bool, migrate: bool,
+    ):
         super().__init__()
         self._directory = directory
         self._expected = expected
@@ -243,31 +313,134 @@ class _DurableMockJournal(MockJournal):
         self._owner_thread = get_ident()
         self._closed = False
         self._failed = False
+        self.ordered = ordered
+        self._replay = _ReplayState() if ordered else None
         path = directory / SNAPSHOT_NAME
         self._stale = _lstat(directory / TEMP_NAME) is not None
         if initialize:
             if self._stale or _lstat(path) is not None:
                 raise MockSnapshotError("Mock snapshot initialization requires unused state.")
-            self._image = _encode_snapshot(generation, ())
+            self._image = _encode_snapshot(generation, (), self._replay)
             _replace_image(directory, expected, self._image)
         else:
             self._image = _read_image(path)
-            records = _decode_snapshot(self._image, generation)
+            version = SNAPSHOT_VERSION if ordered and not migrate else LEGACY_SNAPSHOT_VERSION
+            records, self._replay = _decode_snapshot(self._image, generation, version)
             _sync_directory(directory, expected)
             self._records = {record.action.action_id: record for record in records}
+            if migrate:
+                self._migrate(records)
 
     @property
     def degraded(self) -> bool:
         return self._closed or self._failed or self._stale or self._owner_thread != get_ident()
 
+    @property
+    def clock_floor(self) -> datetime | None:
+        return self._replay.clock_floor if self._replay is not None else None
+
     def close(self) -> None:
         self._closed = True
+        self._proposals.clear()
 
-    def _commit(self, record: MockRecord) -> None:
+    def _migrate(self, records: tuple[MockRecord, ...]) -> None:
+        replay = _ReplayState(
+            max((record.action.decision_id for record in records), default=0),
+            max((record.updated_at for record in records), default=None),
+            tuple(sorted(record.action.action_id for record in records)),
+        )
+        self._publish(self._records, replay)
+
+    def identity_refusal(self, action: MockAction) -> str | None:
+        if not self.ordered:
+            return super().identity_refusal(action)
+        if action.action_id != ordered_action_id(self._generation, action.decision_id):
+            return "invalid_action_id"
+        return None
+
+    def retired(self, action_id: str) -> bool:
+        replay = self._replay
+        if replay is None or action_id in self._records or action_id in self._proposals:
+            return False
+        if action_id in replay.legacy_ids:
+            return True
+        identity = ORDERED_ACTION_ID.fullmatch(action_id)
+        return bool(identity and identity[1] == self._generation and int(identity[2], 16) <= replay.reserved_through)
+
+    def reserve(self, action: MockAction, now: datetime) -> str | None:
         if self.degraded:
             raise MockSnapshotError("Mock snapshot journal is unavailable.")
-        records = self._records | {record.action.action_id: record}
-        image = _encode_snapshot(self._generation, tuple(records.values()))
+        replay = self._replay
+        if replay is None:
+            return super().reserve(action, now)
+        try:
+            if canonical_mock_action(action) != action:
+                return "invalid_action"
+        except ValueError:
+            return "invalid_action"
+        refusal = self.identity_refusal(action)
+        if refusal is not None:
+            return refusal
+        duplicate = self.proposal(action.action_id) == action
+        if action.decision_id <= replay.reserved_through and not duplicate:
+            return "decision_sequence_retired"
+        if not is_utc(now) or (replay.clock_floor is not None and now < replay.clock_floor):
+            return "utc_clock_regressed"
+        if not action.issued_at <= now < action.expires_at or now - action.issued_at >= MAX_MOCK_REQUEST_AGE:
+            if duplicate:
+                self.discard_proposal(action.action_id)
+            return "stale_action"
+        if duplicate:
+            return None
+        if len(self._proposals) >= MAX_PENDING_PROPOSALS:
+            return "proposal_capacity"
+        self._publish(self._records, replace(replay, reserved_through=action.decision_id, clock_floor=now))
+        self._proposals[action.action_id] = action
+        return None
+
+    def admission_refusal(self, action: MockAction) -> str | None:
+        refusal = self.identity_refusal(action)
+        if self.ordered and refusal is None and self.proposal(action.action_id) != action:
+            return "action_not_reserved"
+        return refusal
+
+    def compact(self, now: datetime, inspect: Callable[[MockAction], MockMatch]) -> int:
+        replay = self._replay
+        if replay is None:
+            return 0
+        if self.degraded:
+            raise MockSnapshotError("Mock snapshot journal is unavailable.")
+        if not is_utc(now) or (replay.clock_floor is not None and now < replay.clock_floor):
+            return 0
+        retired: set[str] = set()
+        for record in sorted(self._records.values(), key=lambda item: item.updated_at):
+            if (
+                record.terminal and now - record.updated_at >= MAX_MOCK_REQUEST_AGE
+                and inspect(record.action) is MockMatch.ABSENT
+            ):
+                retired.add(record.action.action_id)
+                if len(retired) == MAX_COMPACTION_BATCH:
+                    break
+        if retired:
+            records = {key: record for key, record in self._records.items() if key not in retired}
+            self._publish(records, replace(replay, clock_floor=now))
+        return len(retired)
+
+    def _commit(self, record: MockRecord) -> None:
+        action_id = record.action.action_id
+        replay = self._replay
+        if replay is not None:
+            if action_id not in self._records and replay.clock_floor is not None and record.updated_at < replay.clock_floor:
+                raise MockSnapshotError("Mock admission clock is behind its snapshot.")
+            floor = max(replay.clock_floor or record.updated_at, record.updated_at)
+            replay = replace(replay, clock_floor=floor)
+        self._publish(self._records | {action_id: record}, replay)
+        self.discard_proposal(action_id)
+
+    def _publish(self, records: dict[str, MockRecord], replay: _ReplayState | None) -> None:
+        if self.degraded:
+            raise MockSnapshotError("Mock snapshot journal is unavailable.")
+        image = _encode_snapshot(self._generation, tuple(records.values()), replay)
         try:
             if not os.path.samestat(self._expected, _directory_info(self._directory)):
                 raise MockSnapshotError("Mock snapshot directory changed.")
@@ -279,13 +452,18 @@ class _DurableMockJournal(MockJournal):
             raise MockSnapshotError("Mock snapshot commit could not be confirmed.") from None
         self._image = image
         self._records = records
+        self._replay = replay
 
 
 @contextmanager
-def open_mock_journal(directory: Path, generation: str, *, initialize: bool = False) -> Iterator[MockJournal]:
+def open_mock_journal(
+    directory: Path, generation: str, *, initialize: bool = False, ordered: bool = False, migrate: bool = False,
+) -> Iterator[MockJournal]:
     """Open one synthetic recovery journal in a trusted, dedicated local directory."""
-    if not isinstance(generation, str) or re.fullmatch(r"[a-f0-9]{32}", generation) is None:
+    if not isinstance(generation, str) or LEGACY_ACTION_ID.fullmatch(generation) is None:
         raise MockSnapshotError("Invalid mock snapshot generation.")
+    if migrate and (initialize or not ordered):
+        raise MockSnapshotError("Mock migration requires an existing legacy snapshot and ordered mode.")
     directory = directory.absolute()
     try:
         expected = _directory_info(directory)
@@ -298,7 +476,9 @@ def open_mock_journal(directory: Path, generation: str, *, initialize: bool = Fa
                 _check_file(lock_path.lstat())
                 if not os.path.samestat(expected, _directory_info(directory)):
                     raise MockSnapshotError("Mock snapshot directory changed.")
-                journal = _DurableMockJournal(directory, expected, generation, initialize=initialize)
+                journal = _DurableMockJournal(
+                    directory, expected, generation, initialize=initialize, ordered=ordered, migrate=migrate,
+                )
             except MockSnapshotError:
                 raise
             except OSError:

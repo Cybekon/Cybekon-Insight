@@ -5,7 +5,7 @@ from enum import Enum
 from math import isfinite
 
 from src.mock_response_executor import (
-    MAX_MOCK_RECORDS, MOCK_SCOPE, MockAction, MockEntry, MockExecutor, MockMatch, MockPermit,
+    LEGACY_ACTION_ID, MAX_MOCK_RECORDS, MOCK_SCOPE, MockAction, MockEntry, MockExecutor, MockMatch, MockPermit,
     canonical_mock_action, is_utc, valid_mock_permit,
 )
 from src.response_policy import Attribution, ResponseDecision
@@ -21,6 +21,7 @@ class MockStatus(str, Enum):
     ROLLED_BACK = "mock_rolled_back"
     RECONCILIATION_REQUIRED = "mock_reconciliation_required"
     EVIDENCE_DEGRADED = "mock_evidence_degraded"
+    RETIRED = "mock_retired"
 
 
 _TERMINAL = frozenset({MockStatus.APPLY_FAILED, MockStatus.EXPIRED, MockStatus.ROLLED_BACK})
@@ -67,6 +68,7 @@ class MockResult:
 
 
 _JOURNAL_UNAVAILABLE = MockResult(MockStatus.EVIDENCE_DEGRADED, reason="journal_unavailable")
+MAX_PENDING_PROPOSALS = 16
 
 
 def validate_mock_record(record: MockRecord) -> None:
@@ -94,14 +96,50 @@ def validate_mock_record(record: MockRecord) -> None:
 class MockJournal:
     """Bounded fixture state retained while a coordinator is reconstructed."""
 
+    ordered = False
+    clock_floor: datetime | None = None
+
     def __init__(self) -> None:
         self._records: dict[str, MockRecord] = {}
+        self._proposals: dict[str, MockAction] = {}
 
     def get(self, action_id: str) -> MockRecord | None:
         return self._records.get(action_id)
 
     def snapshot(self) -> tuple[MockRecord, ...]:
         return tuple(self._records.values())
+
+    def proposal(self, action_id: str) -> MockAction | None:
+        return self._proposals.get(action_id)
+
+    def proposals(self) -> tuple[MockAction, ...]:
+        return tuple(self._proposals.values())
+
+    def discard_proposal(self, action_id: str) -> None:
+        self._proposals.pop(action_id, None)
+
+    def identity_refusal(self, action: MockAction) -> str | None:
+        if LEGACY_ACTION_ID.fullmatch(action.action_id) is None:
+            return "invalid_action_id"
+        return None
+
+    def reserve(self, action: MockAction, now: datetime) -> str | None:
+        refusal = self.identity_refusal(action)
+        if refusal is not None:
+            return refusal
+        if len(self._proposals) >= MAX_PENDING_PROPOSALS:
+            return "proposal_capacity"
+        self._proposals[action.action_id] = action
+        return None
+
+    def retired(self, action_id: str) -> bool:
+        return False
+
+    def admission_refusal(self, action: MockAction) -> str | None:
+        return self.identity_refusal(action)
+
+    def compact(self, now: datetime, inspect: Callable[[MockAction], MockMatch]) -> int:
+        return 0
 
     @property
     def degraded(self) -> bool:
@@ -111,6 +149,8 @@ class MockJournal:
         validate_mock_record(record)
         previous = self.get(record.action.action_id)
         if previous is None:
+            if self.admission_refusal(record.action) is not None:
+                raise ValueError("Invalid mock admission identity.")
             allowed = record.status is MockStatus.APPLY_PENDING
             if len(self._records) >= MAX_MOCK_RECORDS:
                 raise OSError("Mock journal capacity reached.")
@@ -144,7 +184,7 @@ class MockResponseLifecycle:
         self._may_mutate = may_mutate
         records = journal.snapshot()
         self._latest_utc = max((record.updated_at for record in records), default=started.utc)
-        self._latest_utc = max(started.utc, self._latest_utc)
+        self._latest_utc = max(started.utc, journal.clock_floor or started.utc, self._latest_utc)
         self._last_elapsed = started.elapsed
         self._deadlines = {
             record.action.action_id: started.elapsed
@@ -156,6 +196,9 @@ class MockResponseLifecycle:
         if at.elapsed < self._last_elapsed:
             raise ValueError("Mock elapsed time must be nondecreasing.")
         self._last_elapsed = at.elapsed
+        floor = self._journal.clock_floor
+        if floor is not None:
+            self._latest_utc = max(self._latest_utc, floor)
         if at.utc < self._latest_utc:
             return False
         self._latest_utc = at.utc
@@ -220,8 +263,15 @@ class MockResponseLifecycle:
             return _JOURNAL_UNAVAILABLE
         record = self._journal.get(action_id)
         if record is None:
-            return MockResult(MockStatus.WITHHELD, action_id, "unknown_action")
+            return self._missing(action_id)
         return self._existing(record)
+
+    def _missing(self, action_id: str) -> MockResult:
+        if any(entry.action_id == action_id for entry in self.unexpected_owned()):
+            return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "untracked_owned_state")
+        if self._journal.retired(action_id):
+            return MockResult(MockStatus.RETIRED, action_id)
+        return MockResult(MockStatus.WITHHELD, action_id, "unknown_action")
 
     def _mutation_window_open(self) -> bool:
         return self._may_mutate is None or self._may_mutate()
@@ -237,6 +287,8 @@ class MockResponseLifecycle:
         action_id = action.action_id
         if not fresh_clock:
             return MockResult(MockStatus.WITHHELD, action_id, "utc_clock_regressed")
+        if self._journal.retired(action_id):
+            return self._missing(action_id)
         if (
             not isinstance(decision, ResponseDecision) or not decision.eligible_for_simulation
             or decision.attribution is not Attribution.OPERATOR_ATTESTED or decision.address != action.target
@@ -251,6 +303,9 @@ class MockResponseLifecycle:
             if previous.action != action:
                 return MockResult(MockStatus.WITHHELD, action_id, "conflicting_action_id")
             return self._existing(previous, "duplicate_request")
+        refusal = self._journal.admission_refusal(action)
+        if refusal is not None:
+            return MockResult(MockStatus.WITHHELD, action_id, refusal)
         records = self._journal.snapshot()
         original_decision = next(
             (record for record in records if record.action.decision_id == action.decision_id), None,
@@ -267,8 +322,14 @@ class MockResponseLifecycle:
         if self._requires_reconciliation(records) or self._inspect(action) is not MockMatch.ABSENT:
             return MockResult(MockStatus.RECONCILIATION_REQUIRED, action_id, "unexpected_mock_state")
         if len(records) >= MAX_MOCK_RECORDS:
-            return MockResult(MockStatus.EVIDENCE_DEGRADED, action_id, "mock_journal_capacity")
-
+            if not self._mutation_window_open():
+                return MockResult(MockStatus.WITHHELD, action_id, "processing_deadline")
+            try:
+                removed = self._journal.compact(at.utc, self._inspect)
+            except OSError:
+                return MockResult(MockStatus.EVIDENCE_DEGRADED, action_id, "journal_write_unconfirmed")
+            if not removed:
+                return MockResult(MockStatus.EVIDENCE_DEGRADED, action_id, "mock_journal_capacity")
         if not self._mutation_window_open():
             return MockResult(MockStatus.WITHHELD, action_id, "processing_deadline")
         pending = MockRecord(action, MockStatus.APPLY_PENDING, at.utc, permit=permit, admitted_at=at.utc)
@@ -295,9 +356,7 @@ class MockResponseLifecycle:
         self._note_time(at)
         record = self._journal.get(action_id)
         if record is None:
-            if any(entry.action_id == action_id for entry in self.unexpected_owned()):
-                return MockResult(MockStatus.RECONCILIATION_REQUIRED, reason="untracked_owned_state")
-            return MockResult(MockStatus.WITHHELD, reason="unknown_action")
+            return self._missing(action_id)
         if record.status not in (MockStatus.APPLY_PENDING, MockStatus.REMOVAL_PENDING):
             return self._existing(record)
 
@@ -344,7 +403,7 @@ class MockResponseLifecycle:
         self._note_time(at)
         record = self._journal.get(action_id)
         if record is None:
-            return MockResult(MockStatus.WITHHELD, reason="unknown_action")
+            return self._missing(action_id)
         if record.status is MockStatus.APPLIED:
             return self._remove(record, MockStatus.ROLLED_BACK)
         return self._existing(record)

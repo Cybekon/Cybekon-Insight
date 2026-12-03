@@ -69,11 +69,11 @@ def frame(body):
     return struct.pack("!I", len(body)) + body
 
 
-def unpack(data):
+def unpack(data, *, version=1):
     size, = struct.unpack("!I", data[:4])
     assert 0 < size <= ipc.MAX_RESPONSE_BYTES and len(data) == size + 4
     result = json.loads(data[4:])
-    assert result["version"] == 1 and result["mock_only"] is True
+    assert result["version"] == version and result["mock_only"] is True
     return result
 
 
@@ -249,7 +249,7 @@ def connect(path):
     return connection
 
 
-def read_reply(connection):
+def read_reply(connection, *, version=1):
     data = b""
     try:
         while chunk := connection.recv(4096):
@@ -259,19 +259,19 @@ def read_reply(connection):
         if not data:
             return None
         raise
-    return unpack(data) if data else None
+    return unpack(data, version=version) if data else None
 
 
-def exchange(path, body=None, *, wire=None):
+def exchange(path, body=None, *, wire=None, version=1):
     with connect(path) as connection:
         if body is not None or wire is not None:
             connection.sendall(frame(body) if wire is None else wire)
         connection.shutdown(socket.SHUT_WR)
-        return read_reply(connection)
+        return read_reply(connection, version=version)
 
 
 @contextmanager
-def listening(dirs, *, initialize=True, entries=(UNRELATED,), policy=POLICY, roles=None):
+def listening(dirs, *, initialize=True, entries=(UNRELATED,), policy=POLICY, roles=None, ordered=False):
     runtime, state = dirs
     if roles is None:
         roles = (os.geteuid(), os.geteuid() + 1)
@@ -280,7 +280,7 @@ def listening(dirs, *, initialize=True, entries=(UNRELATED,), policy=POLICY, rol
     def open_and_serve():
         with ipc.open_mock_ipc(
             runtime, state, GENERATION, monitor_uid=roles[0], operator_uid=roles[1],
-            policy=policy, entries=entries, initialize=initialize,
+            policy=policy, entries=entries, initialize=initialize, ordered=ordered,
         ) as service:
             ready.set()
             service.serve(stop)

@@ -446,7 +446,7 @@ The standalone `open_mock_journal` context is for synthetic workflows.
 It takes a private local directory and an expected generation. Explicit
 initialization creates a snapshot only in unused state. Reopen validates
 the version, generation, checksum, record bounds and lifecycle fields.
-The version 1 snapshot is limited to 128 KiB and 64 total records.
+Both snapshot versions are limited to 128 KiB and 64 total records.
 It stores the exact action and deadline, consumed permit scope and
 validity, admission time and the current pending or verified mock phase.
 The checksum detects accidental damage. Protect the directory from
@@ -480,18 +480,71 @@ The IPC service checks for due expiry while it runs. A standalone
 coordinator checks when its caller requests cleanup. Cross-process monotonic
 continuity and kernel-managed expiry are outside this mock's guarantees.
 
-The snapshot retains all records, including terminal records and consumed
-permits, for the supplied generation. After 64 admitted actions, even
-when all have completed, capacity prevents further admissions in that
-generation. Existing records remain available for recovery and rollback
-without deleting unfinished recovery information or releasing replay
-guards. SQLite remains at schema 5. Historical response evidence and its
-retention are independent of the mock journal.
+Version 1 retains every admitted record and reaches capacity after 64
+admissions. Version 2 adds bounded compaction. SQLite remains at schema 5
+and its historical decision evidence is independent of the journal.
+
+#### Ordered replay protection and compaction
+
+Use `open_mock_journal(..., ordered=True, initialize=True)` with unused
+state to create version 2. Use `ordered=True` on ordinary reopen.
+For an existing version 1 snapshot, stop its writer and open it once
+with `ordered=True, migrate=True`. Migration validates the entire
+original image, keeps every record, permit and deadline, and publishes
+the new image under the existing lock. The initial decision fence is
+the greatest decision ID in the legacy image. This conservatively
+retires gaps in that range. The image keeps the exact legacy action IDs
+for historical status and closes that namespace to new admissions.
+
+On interrupted migration, inspect which primary version was published
+before choosing how to reopen. A valid version 2 primary reopens through
+normal ordered mode. A valid version 1 primary can retry migration once
+any ambiguous temporary artifact has been reviewed. Startup preserves
+damaged or unsupported images, and ordinary ordered reopen rejects a
+version 1 primary. Keep lifecycle work paused while storage is uncertain.
+The checksum detects corruption. Deliberate offline restore of a valid
+older version 2 image can roll back its fence, even when the generation
+matches. A suspected restore, missing image or journal generation
+change requires independently reviewed recovery before new admissions.
+
+Version 2 uses one trusted, positively increasing decision sequence
+for the expected generation. `ordered_action_id(generation, decision_id)`
+derives the action ID as the 32 lowercase generation hex digits, a
+period, and the decision ID as 16 lowercase hex digits. IDs range from
+1 through `2**63 - 1`. The journal must durably reserve a new sequence
+above its current fence before a proposal is acknowledged. Gaps are
+retired along with used sequences. A live exact reservation can be
+approved. After expiry, revocation or restart, previously reserved
+sequences stay retired. Exhaustion stops new reservations.
+
+The producer must give each decision one stable sequence in the
+configured generation. Recreating the monitor database does not reset
+the executor's sequence. Resume only with a verified stream of genuine
+new decisions above the fence. Relabelled evidence under a new number
+cannot be established by the numeric fence. Independent operator review
+and trusted decision provenance remain necessary. The journal records a
+UTC floor with its durable changes, and requests cannot recover their
+grant window by moving UTC behind committed state.
+
+At capacity, a new eligible admission can retire up to 16 of the oldest
+eligible terminal records. The record must show a verified terminal
+outcome, have been terminal for at least 60 seconds, and pass a fresh
+readback showing absence. Active, pending, uncertain and conflicting
+records remain available for recovery. Compaction publishes the
+remaining records and replay fence in one image. If space cannot be
+reclaimed, admissions pause and recovery and rollback remain available
+for records the journal can safely update. This preserves a bounded
+window of detailed history. Retired records lose their original result,
+target and deadline details from status inspection. The journal is a
+recovery store with bounded history.
 
 #### Restricted local mock IPC
 
 `src.mock_response_ipc.open_mock_ipc` opens a standalone Linux endpoint
-and its durable journal. Call `service.serve(stop_event)` in the same
+and its durable journal. Select `ordered=True` for protocol and snapshot
+version 2. The default version 1 endpoint remains available for legacy
+synthetic fixtures and each mode rejects the other wire version.
+Call `service.serve(stop_event)` in the same
 thread as the opening context. Set the event to request shutdown and
 leave the context to release the writer and remove its socket. The
 monitor runs independently and keeps monitoring-only as its default.
@@ -511,13 +564,16 @@ occupied paths, including stale socket nodes and symlinks. Review a
 stale node and confirm its service has stopped before removing it.
 Cleanup checks the inode and preserves a replacement at the same path.
 
-Protocol version 1 uses one frame per connection. Each frame has a
+Both protocol versions use one frame per connection. Each frame has a
 four-byte unsigned big-endian byte count followed by a UTF-8 JSON object.
 The client sends one request and shuts down its write side to delimit it.
 Requests are capped at 4 KiB and replies at 2 KiB. Duplicate keys, nested
 objects, arrays, extra fields, and trailing data are rejected. Each
-request includes `version`, `operation`, `action_id` (32 lowercase
-hex digits), and `request_id` in the form `operation:action_id`.
+request includes `version`, `operation`, `action_id`, and `request_id`
+in the form `operation:action_id`. Version 1 accepts 32 lowercase hex
+digits as the action ID. Version 2 requires the ordered action ID for
+proposal and approval. It also accepts legacy IDs for inspection,
+status and scoped recovery of migrated actions.
 
 | Operation | Role | Purpose |
 | --- | --- | --- |
@@ -546,14 +602,20 @@ Forensic operator UID attribution requires a separate durable contract.
 
 Replies carry `mock_only: true`, with a mock status or sanitized error.
 Echoed identifiers refer to the request. An equivalent existing action
-may appear as `related_action_id`. `mock_proposed` acknowledges an
-in-memory proposal. `mock_applied` means the journal and exact synthetic
+may appear as `related_action_id`. `mock_proposed` acknowledges live
+proposal details, which are kept in memory. In version 2 it also confirms
+the durable sequence reservation. `mock_applied` means the journal and exact synthetic
 readback support the mock outcome. If a reply is lost, look up the exact
 action with `status` and use operator `reconcile` for pending state.
 The service can admit a complete frame after the client disconnects.
 An incomplete frame has no effect. Repeating approval for an admitted
 action provides its current status without reissuing a grant or changing
-the deadline. Unapproved proposals are discarded on restart.
+the deadline. In version 2, `mock_retired` identifies a compacted record
+or a sequence fenced by reservation, restart, or a gap. It conveys no
+historical outcome. `unknown_action` indicates an identity outside
+known records and the retirement fence. Invalid frames receive sanitized
+errors and conflicting owned state requires recovery. Restart discards
+unapproved proposal details and retains the version 2 fence.
 
 The endpoint retains up to 16 pending proposals and handles one accepted
 connection and one mock mutation at a time, with a listen backlog of four.
@@ -562,6 +624,8 @@ and reply. Expiration after durable intent leaves pending evidence.
 Storage flushes run synchronously and may outlast that budget. If a fake
 mutation has already occurred, the service still attempts to record its
 outcome. Shutdown can wait for the in-flight socket or storage operation.
+Ordered mode adds a snapshot publication per accepted proposal and
+one compaction publication when the admission path reclaims space.
 The mock shares one queue across roles. Sustained local contention can
 delay operator access.
 

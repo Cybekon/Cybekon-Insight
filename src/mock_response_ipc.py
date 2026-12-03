@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import socket
 import stat
 import struct
@@ -16,25 +15,26 @@ from threading import Event, get_ident
 from time import monotonic
 
 from src.mock_response_executor import (
-    MAX_MOCK_REQUEST_AGE, MOCK_SCOPE, MockAction, MockEntry, MockExecutor, MockPermit,
+    LEGACY_ACTION_ID, MAX_MOCK_REQUEST_AGE, MOCK_SCOPE, ORDERED_ACTION_ID, MockAction, MockEntry, MockExecutor, MockPermit,
     canonical_mock_action,
 )
-from src.mock_response_lifecycle import MockJournal, MockResponseLifecycle, MockResult, MockTime
+from src.mock_response_lifecycle import (
+    MAX_PENDING_PROPOSALS, MockJournal, MockResponseLifecycle, MockResult, MockStatus, MockTime,
+)
 from src.mock_response_snapshot import open_mock_journal
 from src.response_policy import Attribution, DecisionReason, ResponseDecision, ResponseMode, ResponsePolicy
 
 
 PROTOCOL_VERSION = 1
+ORDERED_PROTOCOL_VERSION = 2
 SOCKET_NAME = "mock-response.sock"
 MAX_REQUEST_BYTES = 4096
 MAX_RESPONSE_BYTES = 2048
-MAX_PENDING_PROPOSALS = 16
 CONNECTION_BACKLOG = 4
 REQUEST_SECONDS = 1.0
 POLL_SECONDS = 0.1
 _HEADER = struct.Struct("!I")
 _UCRED = struct.Struct("=iII")
-_ID = re.compile(r"[a-f0-9]{32}")
 _COMMON = frozenset({"version", "operation", "request_id", "action_id"})
 _ACTION = frozenset({
     "decision_id", "target", "issued_at", "lifetime_seconds", "policy_version", "scope",
@@ -60,6 +60,7 @@ class _Request:
     request_id: str
     action_id: str
     action: MockAction | None = None
+    version: int = PROTOCOL_VERSION
 
 
 def _utc_text(value: datetime) -> str:
@@ -117,7 +118,7 @@ def _flat_json(value: str) -> bool:
     return opened
 
 
-def _parse_request(body: bytes) -> _Request:
+def _parse_request(body: bytes, *, version: int = PROTOCOL_VERSION) -> _Request:
     try:
         if not 0 < len(body) <= MAX_REQUEST_BYTES:
             raise ValueError
@@ -132,7 +133,7 @@ def _parse_request(body: bytes) -> _Request:
         raise _Rejected("invalid_request") from None
     if not isinstance(fields, dict) or type(fields.get("version")) is not int:
         raise _Rejected("invalid_request")
-    if fields["version"] != PROTOCOL_VERSION:
+    if fields["version"] != version:
         raise _Rejected("unsupported_version")
     operation = fields.get("operation")
     if not isinstance(operation, str) or operation not in _OPERATIONS:
@@ -141,13 +142,18 @@ def _parse_request(body: bytes) -> _Request:
     if fields.keys() != (_COMMON | _ACTION if has_action else _COMMON):
         raise _Rejected("invalid_request")
     action_id = fields["action_id"]
-    if not isinstance(action_id, str) or _ID.fullmatch(action_id) is None:
+    if not isinstance(action_id, str):
+        raise _Rejected("invalid_action")
+    legacy = LEGACY_ACTION_ID.fullmatch(action_id) is not None
+    allowed_legacy = legacy and (version == PROTOCOL_VERSION or not has_action)
+    allowed_ordered = version == ORDERED_PROTOCOL_VERSION and ORDERED_ACTION_ID.fullmatch(action_id) is not None
+    if not (allowed_legacy or allowed_ordered):
         raise _Rejected("invalid_action")
     request_id = fields["request_id"]
     if request_id != f"{operation}:{action_id}":
         raise _Rejected("invalid_request_id")
     if not has_action:
-        return _Request(operation, request_id, action_id)
+        return _Request(operation, request_id, action_id, version=version)
     if fields["scope"] != MOCK_SCOPE:
         raise _Rejected("invalid_scope")
     if fields["decision"] != DecisionReason.SIMULATION_ELIGIBLE.value or fields["source"] != "openssh":
@@ -164,14 +170,14 @@ def _parse_request(body: bytes) -> _Request:
             raise ValueError
     except ValueError:
         raise _Rejected("invalid_action") from None
-    return _Request(operation, request_id, action_id, action)
+    return _Request(operation, request_id, action_id, action, version)
 
 
 def _response(
     request: _Request | None = None, *, result: MockResult | None = None, error: str | None = None,
-    action: MockAction | None = None, proposed: bool = False,
+    action: MockAction | None = None, proposed: bool = False, version: int = PROTOCOL_VERSION,
 ) -> bytes:
-    payload: dict = {"version": PROTOCOL_VERSION, "mock_only": True}
+    payload: dict = {"version": request.version if request is not None else version, "mock_only": True}
     if request is not None:
         payload.update(request_id=request.request_id, action_id=request.action_id)
     if error is not None:
@@ -211,7 +217,7 @@ class _Service:
         self._executor = executor
         self._policy = policy
         self._roles = {monitor_uid: "monitor", operator_uid: "operator"}
-        self._proposals: dict[str, MockAction] = {}
+        self._version = ORDERED_PROTOCOL_VERSION if journal.ordered else PROTOCOL_VERSION
         self._deadline = 0.0
         self._grant_window: tuple[datetime, datetime] | None = None
         self._stop = Event()
@@ -244,16 +250,19 @@ class _Service:
         if not self._may_mutate():
             raise _Rejected("processing_deadline")
         proposal_now = self._proposal_now(now)
-        for key, candidate in tuple(self._proposals.items()):
+        for candidate in self._journal.proposals():
             if proposal_now >= _approval_cutoff(candidate):
-                del self._proposals[key]
+                self._journal.discard_proposal(candidate.action_id)
         record = self._journal.get(action_id)
-        proposal = self._proposals.get(action_id)
+        proposal = self._journal.proposal(action_id)
         if action is not None:
+            refusal = self._journal.identity_refusal(action)
+            if refusal is not None:
+                raise _Rejected(refusal)
             existing = record.action if record is not None else proposal
             if existing is not None and existing != action:
                 raise _Rejected("conflicting_request_id")
-            if record is not None:
+            if record is not None or self._journal.retired(action_id):
                 return _response(request, result=self._lifecycle.status(action_id))
             refusal = self._executor.action_refusal(action, now.utc)
             if refusal is not None:
@@ -267,16 +276,21 @@ class _Service:
                 raise _Rejected("policy_ineligible")
             if operation == "propose":
                 if proposal is None:
-                    if len(self._proposals) >= MAX_PENDING_PROPOSALS:
-                        raise _Rejected("proposal_capacity")
-                    self._proposals[action_id] = action
+                    try:
+                        refusal = self._journal.reserve(action, now.utc)
+                    except OSError:
+                        return _response(request, result=MockResult(
+                            MockStatus.EVIDENCE_DEGRADED, action_id, "journal_write_unconfirmed",
+                        ))
+                    if refusal is not None:
+                        raise _Rejected(refusal)
                 return self._proposed(request)
             if proposal is None:
                 raise _Rejected("unknown_proposal")
             deadline = now.elapsed + (cutoff - proposal_now).total_seconds()
             return _response(request, result=self._approve(proposal, now, deadline))
         if operation in {"status", "inspect"}:
-            if proposal is not None:
+            if proposal is not None and not self._journal.degraded:
                 return self._proposed(request, inspect=operation == "inspect")
             return _response(
                 request, result=self._lifecycle.status(action_id),
@@ -287,7 +301,7 @@ class _Service:
         return _response(request, result=self._lifecycle.rollback(action_id, now))
 
     def _proposed(self, request: _Request, *, inspect: bool = False) -> bytes:
-        action = self._proposals[request.action_id] if inspect else None
+        action = self._journal.proposal(request.action_id) if inspect else None
         return _response(request, action=action, proposed=True)
 
     def _approve(self, action: MockAction, now: MockTime, proposal_deadline: float) -> MockResult:
@@ -298,12 +312,12 @@ class _Service:
         permit = MockPermit(action, _approval_cutoff(action))
         self._deadline = min(self._deadline, proposal_deadline)
         # Only the OS-authenticated operator dispatch can enter this scope.
-        del self._proposals[action.action_id]
         self._grant_window = (now.utc, permit.valid_until)
         try:
             with self._executor.one_use_permit(permit):
                 return self._lifecycle.submit(action, decision, now)
         finally:
+            self._journal.discard_proposal(action.action_id)
             self._grant_window = None
 
     def _handle(self, connection: socket.socket, deadline: float) -> None:
@@ -314,11 +328,11 @@ class _Service:
                 role = self._roles.get(peer[1])
                 if role is None:
                     raise _Rejected("unauthorized_peer")
-                request = _parse_request(_read_frame(connection, deadline))
+                request = _parse_request(_read_frame(connection, deadline), version=self._version)
                 self._deadline = deadline
                 reply = self._dispatch(request, role, _clock())
             except _Rejected as error:
-                reply = _response(request, error=str(error))
+                reply = _response(request, error=str(error), version=self._version)
             connection.settimeout(_remaining(deadline))
             connection.sendall(reply)
         except OSError:
@@ -437,7 +451,7 @@ def _listener_at(directory: Path, expected: os.stat_result) -> Iterator[socket.s
 def open_mock_ipc(
     runtime_directory: Path, state_directory: Path, generation: str, *,
     monitor_uid: int, operator_uid: int, policy: ResponsePolicy = ResponsePolicy(),
-    entries: tuple[MockEntry, ...] = (), initialize: bool = False,
+    entries: tuple[MockEntry, ...] = (), initialize: bool = False, ordered: bool = False,
 ) -> Iterator[_Service]:
     """Open the standalone Linux mock endpoint and its exclusive recovery journal."""
     if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
@@ -457,7 +471,7 @@ def open_mock_ipc(
             raise MockIpcError("Mock IPC requires separate runtime and recovery directories.")
         executor = MockExecutor(entries=entries, protected_networks=policy.protected_networks)
         with _listener_at(runtime_directory, runtime_info) as listener:
-            with open_mock_journal(state_directory, generation, initialize=initialize) as journal:
+            with open_mock_journal(state_directory, generation, initialize=initialize, ordered=ordered) as journal:
                 yield _Service(listener, journal, executor, policy, monitor_uid, operator_uid)
     except MockIpcError:
         raise

@@ -15,6 +15,19 @@ MOCK_ACTION_KIND = "mock_block"
 MAX_MOCK_RECORDS = 64
 MAX_MOCK_LIFETIME_SECONDS = 300
 MAX_MOCK_REQUEST_AGE = timedelta(seconds=60)
+MAX_MOCK_DECISION_ID = 2**63 - 1
+LEGACY_ACTION_ID = re.compile(r"[a-f0-9]{32}")
+ORDERED_ACTION_ID = re.compile(r"([a-f0-9]{32})\.(?!0{16}\Z)([0-7][a-f0-9]{15})")
+
+
+def ordered_action_id(generation: str, decision_id: int) -> str:
+    """Derive the one action identity for a decision in this journal generation."""
+    if (
+        not isinstance(generation, str) or LEGACY_ACTION_ID.fullmatch(generation) is None
+        or type(decision_id) is not int or not 1 <= decision_id <= MAX_MOCK_DECISION_ID
+    ):
+        raise ValueError("Invalid ordered mock identity.")
+    return f"{generation}.{decision_id:016x}"
 
 
 def is_utc(value: object) -> bool:
@@ -46,8 +59,7 @@ def canonical_mock_action(action: MockAction) -> MockAction:
     target = _literal_address(action.target)
     if (
         not isinstance(action.action_id, str)
-        or re.fullmatch(r"[a-f0-9]{32}", action.action_id) is None
-        or type(action.decision_id) is not int or not 1 <= action.decision_id < 2**63
+        or type(action.decision_id) is not int or not 1 <= action.decision_id <= MAX_MOCK_DECISION_ID
         or action.kind != MOCK_ACTION_KIND
         or type(action.policy_version) is not int or action.policy_version != POLICY_VERSION
         or target is None or not is_utc(action.issued_at)
@@ -55,6 +67,10 @@ def canonical_mock_action(action: MockAction) -> MockAction:
         or not 1 <= action.lifetime_seconds <= MAX_MOCK_LIFETIME_SECONDS
     ):
         raise ValueError("Invalid mock response action.")
+    if LEGACY_ACTION_ID.fullmatch(action.action_id) is None:
+        identity = ORDERED_ACTION_ID.fullmatch(action.action_id)
+        if identity is None or int(identity[2], 16) != action.decision_id:
+            raise ValueError("Invalid ordered mock action.")
     issued_at = action.issued_at.astimezone(timezone.utc)
     if issued_at > datetime.max.replace(tzinfo=timezone.utc) - timedelta(
         seconds=action.lifetime_seconds,
