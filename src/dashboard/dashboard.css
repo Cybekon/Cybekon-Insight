@@ -40,9 +40,17 @@ a { color: var(--accent); }
 .primary:hover:enabled { background: #6720dc; border-color: var(--accent); }
 .skip-link { position: absolute; inset: .75rem auto auto 1rem; z-index: 1; background: var(--surface); padding: .5rem; }
 .skip-link:not(:focus) { clip-path: inset(100%); }
-.brand { display: flex; align-items: center; gap: .75rem; font-size: 1.12rem; white-space: nowrap; }
-.brand strong { font-weight: 680; }
-.brand-mark { width: .9rem; height: .9rem; border: 2px solid var(--accent); transform: rotate(45deg); }
+.brand { display: grid; justify-items: center; gap: .4rem; width: min(100%, 10rem); }
+.brand img { display: block; width: 100%; height: auto; }
+.brand span {
+  padding-inline-start: .29em;
+  color: var(--accent);
+  font-size: .79rem;
+  font-weight: 650;
+  letter-spacing: .29em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
 
 .startup, .login { width: min(27rem, calc(100% - 2.5rem)); margin: clamp(3rem, 14vh, 9rem) auto 2rem; }
 .login .brand { margin: 0 0 1.7rem .22rem; }

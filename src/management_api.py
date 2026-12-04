@@ -38,6 +38,8 @@ _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
     "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+    "/cybekon-wordmark.png": ("cybekon-wordmark.png", "image/png"),
+    "/favicon.png": ("favicon.png", "image/png"),
 }
 _REQUEST_LINE = re.compile(rb"[A-Z]{1,16} /(?!/)[!-~]{0,1023} HTTP/1\.[01]")
 _HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t -~]*")
@@ -365,7 +367,7 @@ class _ManagementRequest(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         if content_type.startswith("text/html"):
-            policy += "; script-src 'self'; style-src 'self'; connect-src 'self'"
+            policy += "; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'"
         self.send_header("Content-Security-Policy", policy)
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")

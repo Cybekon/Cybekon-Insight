@@ -446,23 +446,38 @@ def test_login_body_has_bounded_unambiguous_framing(tmp_path, monkeypatch):
 
 def test_static_asset_allowlist_and_security_headers(tmp_path):
     SecurityDB(tmp_path)
+    assets = {
+        "/": "text/html; charset=utf-8",
+        "/dashboard.css": "text/css; charset=utf-8",
+        "/dashboard.js": "text/javascript; charset=utf-8",
+        "/cybekon-wordmark.png": "image/png",
+        "/favicon.png": "image/png",
+    }
     with serve(tmp_path) as server, closing(HTTPConnection(*server.server_address, timeout=3)) as client:
-        for path, mime in (("/", "text/html"), ("/dashboard.css", "text/css"), ("/dashboard.js", "text/javascript")):
+        for path, mime in assets.items():
             client.request("GET", path)
             response = client.getresponse()
             data = response.read()
             assert response.status == 200
-            assert response.getheader("Content-Type") == mime + "; charset=utf-8"
+            assert response.getheader("Content-Type") == mime
             assert response.getheader("Cache-Control") == "no-store"
             assert response.getheader("X-Content-Type-Options") == "nosniff"
             assert response.getheader("X-Frame-Options") == "DENY"
             assert response.getheader("Referrer-Policy") == "no-referrer"
             assert response.getheader("Access-Control-Allow-Origin") is None
+            assert response.getheader("Cross-Origin-Resource-Policy") == "same-origin"
             assert _TOKEN not in data
             policy = response.getheader("Content-Security-Policy")
             assert "frame-ancestors 'none'" in policy and "form-action 'none'" in policy
             assert "unsafe-inline" not in policy and "unsafe-eval" not in policy
-        for path in ("/../dashboard.js", "/%2e%2e/.development/TASKS.md", "/dashboard.js?x=1", "/src/dashboard/index.html"):
+            image_sources = [directive.strip() for directive in policy.split(";")
+                             if directive.strip().startswith("img-src ")]
+            assert image_sources == (["img-src 'self'"] if path == "/" else [])
+            if mime == "image/png":
+                assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        for path in ("/../dashboard.js", "/%2e%2e/.development/TASKS.md", "/dashboard.js?x=1",
+                     "/src/dashboard/index.html", "/../favicon.png", "/%2e%2e/cybekon-wordmark.png",
+                     "/favicon.png?x=1", "/src/dashboard/cybekon-wordmark.png", "/cybekon-logo.png"):
             client.request("GET", path)
             response = client.getresponse()
             assert response.status == 404

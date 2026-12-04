@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Cybekon Insight</title>
+  <link rel="icon" type="image/png" sizes="86x86" href="/favicon.png">
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
 </head>
@@ -12,7 +13,10 @@
   <noscript><p class="startup">Enable JavaScript to sign in to the local dashboard.</p></noscript>
   <p id="startup" class="startup" role="status" hidden>Checking for a local session…</p>
   <main id="login" class="login" hidden>
-    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Cybekon <strong>Insight</strong></span></div>
+    <div class="brand">
+      <img src="/cybekon-wordmark.png" alt="Cybekon" width="678" height="77">
+      <span>Insight</span>
+    </div>
     <section class="login-panel" aria-labelledby="login-title">
       <h1 id="login-title">Operator sign-in</h1>
       <p>Enter the access token provisioned for this local API.</p>
@@ -28,7 +32,10 @@
   <div id="dashboard" class="shell" hidden>
     <a class="skip-link" href="#view-title">Skip to content</a>
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Cybekon <strong>Insight</strong></span></div>
+      <div class="brand">
+        <img src="/cybekon-wordmark.png" alt="Cybekon" width="678" height="77">
+        <span>Insight</span>
+      </div>
       <nav id="navigation" aria-label="Dashboard views">
         <button type="button" data-view="overview" aria-current="page">Overview</button>
         <button type="button" data-view="observations">Observations</button>

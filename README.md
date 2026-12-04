@@ -34,6 +34,9 @@ hashes and built wheel hash together. The Python wheel includes package
 code, dashboard assets, executable metadata and the Apache 2.0 license.
 Use the reviewed source revision for the service and configuration examples.
 
+The Apache 2.0 license applies to the source code. The Cybekon Insight
+wordmark and favicon have separate [artwork terms](LICENSE-ARTWORK).
+
 Run the installed monitor from any directory:
 
 ```bash
