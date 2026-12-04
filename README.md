@@ -126,14 +126,16 @@ an unavailable or unsafe credential file invalidates all sessions.
 
 Open `http://127.0.0.1:8765/` in a current desktop browser on the same host
 and enter the provisioned token. Use the exact IP and configured port.
-The dashboard works offline with bundled assets. Overview shows a bounded
-count from the newest retained observation page and the latest recorded
-activity. Observations, Response Decisions and Notifications offer filters
-and cursor pagination. System Health reports database access and recent
-timestamps. Monitor liveness, live delivery status, provider health and
-actual firewall enforcement remain unknown or unavailable. Refresh requests
-a new snapshot. The dashboard performs no background polling. An open page
-detects credential rotation on its next request.
+The dashboard works offline with bundled assets. Overview shows counts
+for retained histories and the newest observations with their recorded
+response decisions when available. It displays the last successful
+refresh in UTC and marks a displayed snapshot stale after a failed
+refresh. Observations, Response Decisions and Notifications offer filters
+and cursor pagination. System Health reports API reachability, database
+access, schema and recent timestamps. Monitor liveness is unknown. Live
+provider health and actual firewall enforcement are unavailable. The
+dashboard refreshes on request. An open page detects credential rotation
+on its next request.
 
 Browser sessions expire 15 minutes after sign-in, regardless of activity.
 The process keeps at most 16 sessions and removes expired entries on a
@@ -155,6 +157,7 @@ standard input:
 | GET endpoint | Response |
 | --- | --- |
 | `/api/v1/overview` | `latest_observation`, `latest_decision` and `latest_notification`. Each is the highest-ID retained record or null. |
+| `/api/v1/overview?detail=dashboard` | Bounded retained counts, database readability and up to eight recent observations with decisions linked by observation ID. |
 | `/api/v1/observations` | Observation ID, ingestion time, rule, rule family, source address and log source. |
 | `/api/v1/decisions` | Observation ID, decision time, source address, rule family, threshold context, mode, decision, reason and simulation outcome. |
 | `/api/v1/notifications` | Intent and observation IDs, rule family, delivery state, attempt count, timestamps and a known failure category when applicable. |
@@ -169,8 +172,12 @@ rule-family and outcome codes. A filtered page examines at most 200
 rows plus one lookahead, so it may be empty and still have a continuation.
 Null means the end of the currently retained records.
 Pages reflect separate snapshots. Inserts and retention can change
-the view between requests. Time-range scans and aggregate queries are
-outside this contract.
+the view between requests. The dashboard detail query examines up to
+501 of the highest-ID retained records per history in one transaction.
+Counts describe retained history when `complete` is true. When a history
+reaches the cap, its counts are lower bounds and `complete` is false.
+The counts cover no time window and provide no lifetime totals. A failed
+snapshot returns a sanitized error with no counts.
 
 The API uses an existing schema 5 database in rollback-journal mode.
 Each request opens a short read-only, query-only connection. Keep the

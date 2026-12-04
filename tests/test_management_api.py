@@ -11,7 +11,7 @@ from time import sleep
 
 import pytest
 
-from src import management_api as api
+from src import management_api as api, management_state
 from src.database import SecurityDB
 from src.events import DetectionEvent
 from src.management_state import ManagementState
@@ -167,6 +167,76 @@ def test_projection_and_health_distinguish_historical_mock_outcomes(tmp_path):
         assert reader.execute("PRAGMA query_only").fetchone() == (1,)
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             reader.execute("DELETE FROM alerts")
+
+
+def test_dashboard_overview_retained_counts_and_record_identity(tmp_path):
+    db = SecurityDB(tmp_path)
+    later = _NOW + _WINDOW
+    db.record_observation(_EVENT, _NOW, _NOW - _WINDOW, response_threshold=1, response_policy=ResponsePolicy())
+    db.record_observation(
+        _EVENT, later, later - _WINDOW, notification_threshold=1, response_threshold=1,
+        response_policy=ResponsePolicy(ResponseMode.SIMULATE, local_ssh_attested=True),
+    )
+    with closing(sqlite3.connect(db.db_path)) as writer, writer:
+        writer.execute("DELETE FROM alerts WHERE id = 1")
+        writer.execute("""
+            INSERT INTO alerts (id, timestamp, rule_name, rule_family, ip_address, message)
+            VALUES (9000, ?, ?, 'ssh_authentication', '2001:db8::1', ?)
+        """, (later.isoformat(), _PRIVATE, _PRIVATE))
+    with serve(tmp_path) as server:
+        assert get(server, "overview?detail=other")[0] == 400
+        assert get(server, "overview?detail=dashboard", token=None)[0] == 401
+        assert set(get(server, "overview")[2]) == {"latest_observation", "latest_decision", "latest_notification"}
+        status, _, overview = get(server, "overview?detail=dashboard")
+        assert status == 200 and overview["database"] == "readable"
+        assert overview["counts"] == {
+            "observations": {"retained": 2, "complete": True},
+            "decisions": {"retained": 2, "withheld": 1, "simulated": 1, "complete": True},
+            "notifications": {"retained": 1, "pending": 1, "uncertain": 0, "complete": True},
+        }
+        unrelated, matched = overview["recent_activity"]
+        assert unrelated["id"] == 9000 and unrelated["source_address"] == "2001:db8::1"
+        assert unrelated["response"] is None and unrelated["rule"] is None
+        assert matched["id"] == 2
+        assert matched["response"] == {"decision": "eligible_for_simulation", "outcome": "simulated"}
+        assert _PRIVATE not in json.dumps(overview)
+
+
+def test_dashboard_overview_caps_each_history_and_fails_closed(tmp_path, monkeypatch):
+    db = SecurityDB(tmp_path)
+    with serve(tmp_path) as server:
+        route = "overview?detail=dashboard"
+        empty = get(server, route)[2]
+        assert empty["recent_activity"] == []
+        assert all(item["complete"] and item["retained"] == 0 for item in empty["counts"].values())
+        limit = empty["row_limit"]
+        row_count = limit + 9
+        with closing(sqlite3.connect(db.db_path)) as writer, writer:
+            writer.executemany("INSERT INTO alerts (id) VALUES (?)", ((2 * n,) for n in range(1, row_count + 1)))
+            writer.executemany("""
+                INSERT INTO response_decisions (observation_id, rule_family, observation_count, threshold,
+                    window_seconds, policy_version, mode, attribution, authorization, decision, reason, outcome, decided_at)
+                VALUES (?, 'ssh_authentication', 1, 1, 300, 1, 'monitor', 'unverified', 'execution_unavailable',
+                        'withheld', 'monitor_only', 'not_run', ?)
+            """, ((2 * n, _NOW.isoformat()) for n in range(1, row_count + 1)))
+            writer.executemany("""
+                INSERT INTO notification_intents (observation_id, rule_family, observation_count, window_seconds,
+                    created_at, updated_at, state, attempts)
+                VALUES (?, 'ssh_authentication', 1, 300, ?, ?, ?, 1)
+            """, ((2 * n, _NOW.isoformat(), _NOW.isoformat(), "pending" if n <= 9 else "uncertain")
+                  for n in range(1, row_count + 1)))
+        overview = get(server, route)[2]
+        assert overview["counts"] == {
+            "observations": {"retained": limit, "complete": False},
+            "decisions": {"retained": limit, "withheld": limit, "simulated": 0, "complete": False},
+            "notifications": {"retained": limit, "pending": 0, "uncertain": limit, "complete": False},
+        }
+        assert [item["id"] for item in overview["recent_activity"]] == list(range(2 * row_count, 2 * (row_count - 8), -2))
+        with monkeypatch.context() as budget:
+            budget.setattr(management_state, "_QUERY_SECONDS", -1)
+            status, _, unavailable = get(server, route)
+            assert status == 503 and unavailable == {"error": "state_unavailable"}
+        assert get(server, route)[2] == overview
 
 
 def test_missing_changed_and_wal_databases_are_unavailable(tmp_path):

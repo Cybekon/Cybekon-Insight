@@ -18,6 +18,8 @@ from .sqlite_state import StorageSchemaError, prepare_state
 PAGE_LIMIT = 50
 MAX_ROW_ID = (1 << 63) - 1
 _SCAN_LIMIT = 200
+_SUMMARY_LIMIT = 501
+_ACTIVITY_LIMIT = 8
 _BUSY_SECONDS = 0.05
 _QUERY_SECONDS = 0.10
 _FAMILIES = frozenset(RULE_FAMILIES.values())
@@ -117,6 +119,20 @@ _OVERVIEW_FIELDS = {
     "decisions": "latest_decision",
     "notifications": "latest_notification",
 }
+_OBSERVATION_COUNT = """
+    SELECT count(*) FROM (SELECT id FROM alerts WHERE id > 0 ORDER BY id DESC LIMIT ?)
+"""
+_DECISION_COUNTS = """
+    SELECT count(*), count(CASE WHEN decision = 'withheld' THEN 1 END),
+           count(CASE WHEN outcome = 'simulated' THEN 1 END)
+    FROM (SELECT decision, outcome FROM response_decisions
+          WHERE observation_id > 0 ORDER BY observation_id DESC LIMIT ?)
+"""
+_NOTIFICATION_COUNTS = """
+    SELECT count(*), count(CASE WHEN state = 'pending' THEN 1 END),
+           count(CASE WHEN state = 'uncertain' THEN 1 END)
+    FROM (SELECT state FROM notification_intents WHERE id > 0 ORDER BY id DESC LIMIT ?)
+"""
 
 
 class ManagementState:
@@ -154,6 +170,35 @@ class ManagementState:
                     for name, (query, _) in _FEEDS.items()}
         return {_OVERVIEW_FIELDS[name]: _FEEDS[name][1](row) if row is not None else None
                 for name, row in rows.items()}
+
+    def dashboard_overview(self) -> dict:
+        with self._read() as connection:
+            (observations,) = connection.execute(_OBSERVATION_COUNT, (_SUMMARY_LIMIT,)).fetchone()
+            decisions, withheld, simulated = connection.execute(_DECISION_COUNTS, (_SUMMARY_LIMIT,)).fetchone()
+            notifications, pending, uncertain = connection.execute(_NOTIFICATION_COUNTS, (_SUMMARY_LIMIT,)).fetchone()
+            recent = [_observation(row) for row in connection.execute(_OBSERVATIONS, (MAX_ROW_ID, _ACTIVITY_LIMIT))]
+            responses = {}
+            if recent:
+                placeholders = ", ".join("?" for _ in recent)
+                responses = {
+                    key: {"decision": _known(decision, _DECISIONS), "outcome": _known(outcome, _SIMULATION_OUTCOMES)}
+                    for key, decision, outcome in connection.execute(f"""
+                        SELECT observation_id, substr(decision, 1, 64), substr(outcome, 1, 64)
+                        FROM response_decisions WHERE observation_id IN ({placeholders})
+                    """, [item["id"] for item in recent])
+                }
+        return {
+            "database": "readable",
+            "row_limit": _SUMMARY_LIMIT,
+            "counts": {
+                "observations": {"retained": observations, "complete": observations < _SUMMARY_LIMIT},
+                "decisions": {"retained": decisions, "withheld": withheld, "simulated": simulated,
+                              "complete": decisions < _SUMMARY_LIMIT},
+                "notifications": {"retained": notifications, "pending": pending, "uncertain": uncertain,
+                                  "complete": notifications < _SUMMARY_LIMIT},
+            },
+            "recent_activity": [{**item, "response": responses.get(item["id"])} for item in recent],
+        }
 
     def page(self, name: str, *, limit: int, before_id: int | None, filters: dict[str, str]) -> dict:
         query, project = _FEEDS[name]

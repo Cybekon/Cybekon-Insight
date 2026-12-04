@@ -36,13 +36,17 @@
         <button type="button" data-view="notifications">Notifications</button>
         <button type="button" data-view="health">System Health</button>
       </nav>
-      <footer class="sidebar-footer"><span class="local-dot" aria-hidden="true"></span> Community · Local read-only</footer>
+      <footer class="sidebar-footer">
+        <div class="edition">Community Edition <span id="application-version"></span></div>
+        <p>Local read-only workspace</p>
+      </footer>
     </aside>
     <main class="workspace" aria-labelledby="view-title">
       <header class="workspace-header">
         <div>
           <h1 id="view-title" tabindex="-1">Overview</h1>
           <p id="view-description"></p>
+          <p id="snapshot-status" class="snapshot-status" hidden></p>
         </div>
         <div class="actions">
           <button type="button" id="refresh">Refresh</button>

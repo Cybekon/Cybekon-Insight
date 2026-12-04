@@ -9,11 +9,11 @@ const pagination = byId("pagination");
 const signIn = byId("sign-in");
 const tokenField = byId("token");
 const views = {
-  overview: ["Overview", "Recent retained security activity and database availability."],
-  observations: ["Observations", "Suspicious log observations by descending record ID. Timestamps show ingestion in UTC."],
+  overview: ["Overview", "Retained security activity and local database availability."],
+  observations: ["Observations", "Suspicious log observations ordered by record ID, newest first."],
   decisions: ["Response Decisions", "Recorded policy decisions and simulations. Actual firewall enforcement is unavailable."],
-  notifications: ["Notifications", "Retained queue and delivery outcomes. Live delivery status is unavailable. Provider acceptance does not confirm human receipt."],
-  health: ["System Health", "Readability and latest recorded activity. An empty history cannot establish system safety."],
+  notifications: ["Notifications", "Retained delivery outcomes. Provider acceptance does not confirm human receipt."],
+  health: ["System Health", "Local component status and latest recorded activity."],
 };
 const filterLabels = {rule_family: "Rule family", outcome: "Simulation outcome", state: "Delivery state"};
 const terms = {
@@ -23,11 +23,16 @@ const terms = {
   provider_accepted: "Provider accepted", simulated: "Simulated", not_run: "Not run",
   uncertain: "Uncertain", pending: "Pending", attempted: "Attempted",
 };
-const tones = {readable: "good", reachable: "good", provider_accepted: "good", pending: "warning", uncertain: "warning", unavailable: "warning"};
+const tones = {
+  readable: "good", reachable: "good", provider_accepted: "good",
+  pending: "warning", uncertain: "warning", withheld: "warning",
+  retryable_failure: "failure", permanent_failure: "failure", simulation_failed: "failure",
+  simulated: "simulation", attempted: "muted", not_run: "muted", unavailable: "muted", unknown: "muted",
+};
 const columns = {
   observations: ["ID", "Ingested (UTC)", "Detection", "Source address", "Log source"],
-  decisions: ["Observation", "Decided (UTC)", "Detection / source", "Decision / mode", "Simulation", "Reason / threshold"],
-  notifications: ["Intent", "Detection", "Delivery state", "Attempts", "Created / updated (UTC)", "Next attempt (UTC)"],
+  decisions: ["Observation", "Decided (UTC)", "Family / address", "Policy decision", "Simulation", "Reason / threshold"],
+  notifications: ["Intent", "Detection family", "Delivery state", "Attempts", "Created / updated (UTC)", "Next attempt (UTC)"],
 };
 const pageSize = 25;
 let view = "overview";
@@ -40,6 +45,7 @@ let expiresAt = 0;
 let sessionAction = false;
 let logoutPending = false;
 let visit = 0;
+let lastRefresh = null;
 
 function node(tag, value, className) {
   const el = document.createElement(tag);
@@ -55,8 +61,9 @@ function label(value) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-function stamp(value) {
-  return value == null ? "Unavailable" : value.replace("T", " ").replace(/\+00:00$/, "");
+function stamp(value, withZone = false) {
+  if (value == null) return "Unavailable";
+  return value.replace("T", " ").replace(/(?:\.\d+)?(?:Z|\+00:00)$/, withZone ? " UTC" : "");
 }
 
 async function api(path, {method = "GET", body, signal} = {}) {
@@ -109,6 +116,7 @@ async function openSession(currentVisit) {
   expiresAt = Date.now() + session.expires_in * 1000;
   expiryTimer = setTimeout(expire, session.expires_in * 1000);
   filterOptions = session.filters;
+  byId("application-version").textContent = session.application_version ?? "Version unavailable";
   for (const name of Object.keys(filterOptions)) pages[name] = {values: {}, cursors: [null], next: null};
   byId("startup").hidden = true;
   login.hidden = true;
@@ -153,10 +161,10 @@ byId("login-form").addEventListener("submit", async (event) => {
     if (currentVisit === visit) await openSession(currentVisit);
   } catch (error) {
     if (currentVisit !== visit) return;
-    let message = "Sign-in failed. Check that the local API and credential file are available.";
+    let message = "The local sign-in service is temporarily unavailable. Check the API and try again.";
     if (error.status === 401) message = issued ?
-      "The browser did not accept the secure loopback session cookie. Check its cookie settings and use a supported browser." :
-      "The access token was rejected.";
+      "Could not start a session. Use the exact loopback address in a supported browser with cookies allowed." :
+      "Access token rejected. Check the token and try again.";
     if (error.message === "session_capacity") message = "All local sessions are in use. Sign out of another session or wait for it to expire.";
     status("login-status", message, true);
     tokenField.focus();
@@ -192,6 +200,8 @@ async function signOut() {
 
 function selectView(name) {
   view = name;
+  lastRefresh = null;
+  showRefreshTime();
   const [title, description] = views[name];
   byId("view-title").textContent = title;
   byId("view-description").textContent = description;
@@ -222,15 +232,18 @@ function selectView(name) {
 
 function summary(entries, className = "summary") {
   const list = node("dl", undefined, className);
-  for (const [name, value, tone] of entries) {
+  for (const [name, value, tone, detail] of entries) {
     const entry = node("div");
-    entry.append(node("dt", name), node("dd", value, tone));
+    const description = node("dd", value, tone);
+    if (detail) description.append(node("span", detail, "detail"));
+    entry.append(node("dt", name), description);
     list.append(entry);
   }
   results.append(list);
 }
 
 function table(caption, headings, rows) {
+  results.append(node("p", "Scroll the table to see all columns.", "table-tip"));
   const wrapper = node("div", undefined, "table-scroll");
   wrapper.setAttribute("role", "region");
   wrapper.setAttribute("aria-label", caption);
@@ -260,19 +273,21 @@ function table(caption, headings, rows) {
 const rowFor = {
   observations: (item) => [
     [item.id, null, "numeric"], [stamp(item.ingested_at), null, "numeric"],
-    [label(item.rule), label(item.rule_family)], [item.source_address, null, "numeric"], [label(item.log_source)],
+    [label(item.rule), item.rule_family !== item.rule && item.rule_family ? label(item.rule_family) : null],
+    [item.source_address, null, "address"], [label(item.log_source)],
   ],
   decisions: (item) => [
     [item.observation_id, null, "numeric"], [stamp(item.decided_at), null, "numeric"],
-    [label(item.rule_family), item.source_address ?? "Source unavailable"],
-    [label(item.decision), label(item.mode)], [label(item.outcome)],
+    [label(item.rule_family), item.source_address ?? "Address unavailable", "address"],
+    [label(item.decision), label(item.mode), tones[item.decision]], [label(item.outcome), null, tones[item.outcome]],
     [label(item.reason), item.threshold == null ? "Threshold unavailable" :
       `${item.observation_count ?? "Unavailable"} observed · threshold ${item.threshold} in ${item.window_seconds ?? "unknown"} s`],
   ],
   notifications: (item) => [
     [item.id, item.observation_id == null ? "Observation unavailable" : `Observation ${item.observation_id}`],
     [label(item.rule_family)], [label(item.state), item.failure_category && label(item.failure_category), tones[item.state]],
-    [item.attempts, null, "numeric"], [stamp(item.created_at), `Updated ${stamp(item.updated_at)}`, "numeric"],
+    [item.attempts, null, "numeric"],
+    [stamp(item.created_at), item.updated_at ? `Updated ${stamp(item.updated_at)}` : "Update time unavailable", "numeric"],
     [stamp(item.next_attempt_at), null, "numeric"],
   ],
 };
@@ -283,7 +298,6 @@ function renderPage(name, page, data) {
   const range = page.cursors.at(-1) === null ? "Newest retained range" : "Older retained range";
   status("view-status", `${range} · ${count} ${count === 1 ? "record" : "records"} on this page`);
   if (count) {
-    results.append(node("p", "Scroll the table to see all columns.", "table-tip"));
     table(views[name][0], columns[name], data.items.map(rowFor[name]));
   } else {
     const filtered = Object.values(page.values).some(Boolean);
@@ -293,34 +307,70 @@ function renderPage(name, page, data) {
   }
 }
 
-function renderHealth(health) {
+function renderHealth(health, latest) {
   summary([
-    ["Local API", "Reachable", tones.reachable], ["Database", label(health.database), tones[health.database]],
-    ["SQLite schema", health.schema_version ?? "Unavailable"], ["Monitor liveness", label(health.monitor_liveness)],
-    ["Live provider health", label(health.live_provider_health)], ["Actual firewall enforcement", label(health.firewall_enforcement)],
+    ["Local API", label(health.api), tones[health.api]], ["Database", label(health.database), tones[health.database]],
+    ["SQLite schema", health.schema_version ?? "Unavailable", health.schema_version == null ? "muted" : null],
+    ["Monitor liveness", label(health.monitor_liveness), "muted"],
+    ["Live provider health", label(health.live_provider_health), "muted"],
+    ["Actual firewall enforcement", label(health.firewall_enforcement), "muted"],
+  ], "summary health-summary");
+  if (!latest) return;
+  const {latest_observation: observation, latest_decision: decision, latest_notification: notification} = latest;
+  results.append(node("h2", "Newest retained records by ID", "section-title"));
+  summary([
+    ["Observation ingested", observation ? stamp(observation.ingested_at, true) : "No retained record"],
+    ["Response decided", decision ? stamp(decision.decided_at, true) : "No retained record"],
+    ["Newest notification updated", notification ? stamp(notification.updated_at, true) : "No retained record"],
   ], "summary health-summary");
 }
 
-function renderActivity(name, health, latest, observations) {
-  const {latest_observation: observation, latest_decision: decision, latest_notification: notification} = latest;
-  if (name === "health") renderHealth(health);
-  else summary([
-    ["Observations in newest retained page", observations.next_before_id === null ? observations.items.length : `${pageSize}+`],
-    ["Latest recorded decision", decision ? label(decision.decision) : "No retained record"],
-    ["Latest recorded notification", notification ? label(notification.state) : "No retained record", tones[notification?.state]],
-    ["Database", label(health.database), tones[health.database]],
+function retainedCount(count, complete) {
+  return complete ? `${count}` : count ? `≥ ${count}` : "0 in sample";
+}
+
+function renderOverview({database, counts, row_limit: rowLimit, recent_activity: activity}) {
+  const {observations, decisions, notifications} = counts;
+  results.append(node("h2", "Retained history", "section-title"));
+  summary([
+    ["Observations", retainedCount(observations.retained, observations.complete)],
+    ["Response decisions", retainedCount(decisions.retained, decisions.complete), null,
+      `${retainedCount(decisions.withheld, decisions.complete)} withheld · ${retainedCount(decisions.simulated, decisions.complete)} simulated`],
+    ["Notifications", retainedCount(notifications.retained, notifications.complete), null,
+      `${retainedCount(notifications.pending, notifications.complete)} pending · ${retainedCount(notifications.uncertain, notifications.complete)} uncertain`],
+    ["Local database", label(database), tones[database]],
   ]);
-  if (name === "overview") {
-    results.append(node("p", "The observation count checks the newest 25 retained records. No time window or lifetime total is available. Monitor liveness is unknown.", "muted"));
+  if (Object.values(counts).some(({complete}) => !complete)) {
+    results.append(node("p", `Counts marked ≥ are minimums from the newest ${rowLimit} records in their history.`, "summary-note"));
   }
-  const activity = [
-    ["Observation", observation, observation?.ingested_at, observation && label(observation.rule)],
-    ["Response decision", decision, decision?.decided_at, decision && `${label(decision.decision)} · ${label(decision.outcome)}`],
-    ["Notification", notification, notification?.updated_at, notification && label(notification.state)],
-  ];
-  table("Latest retained activity", ["History", "Recorded activity", "Timestamp (UTC)"], activity.map(
-    ([kind, item, time, detail]) => [[kind], [detail ?? "No retained record"], [item ? stamp(time) : "—", null, "numeric"]],
-  ));
+  const heading = node("div", undefined, "section-header");
+  heading.append(node("h2", "Recent security activity", "section-title"));
+  for (const [viewName, caption] of [["observations", "View observations"], ["decisions", "View decisions"]]) {
+    const button = node("button", caption, "text-button");
+    button.type = "button";
+    button.dataset.view = viewName;
+    heading.append(button);
+  }
+  results.append(heading);
+  if (!activity.length) {
+    results.append(node("p", "No retained observations.", "empty"));
+    return;
+  }
+  table("Newest retained observations", ["Ingested (UTC)", "Detection", "Source address", "Recorded response"], activity.map((item) => {
+    const response = item.response;
+    const outcome = response?.outcome === "not_run" ? response.decision : response?.outcome ?? response?.decision;
+    return [
+      [stamp(item.ingested_at), null, "numeric"], [label(item.rule ?? item.rule_family)],
+      [item.source_address, null, "address"], [response ? label(outcome) : "No retained decision", null, tones[outcome] ?? "muted"],
+    ];
+  }));
+}
+
+function showRefreshTime(stale = false) {
+  const snapshot = byId("snapshot-status");
+  snapshot.hidden = lastRefresh === null;
+  snapshot.textContent = lastRefresh === null ? "" :
+    `Last successful refresh ${stamp(lastRefresh, true)}${stale ? " · Stale snapshot" : ""}`;
 }
 
 function pageButtons(page, busy) {
@@ -330,9 +380,9 @@ function pageButtons(page, busy) {
   byId("next").setAttribute("aria-disabled", busy || !page || page.next === null);
 }
 
-async function refresh() {
+async function refresh(keepSnapshot = false) {
   revision += 1;
-  results.replaceChildren();
+  if (!keepSnapshot) results.replaceChildren();
   results.setAttribute("aria-busy", "true");
   status("view-status", "Loading…");
   pageButtons(pages[view], true);
@@ -355,28 +405,42 @@ async function refresh() {
         for (const [key, value] of Object.entries(page.values)) if (value) query.set(key, value);
         const data = await api(`${name}?${query}`, options);
         if (current()) renderPage(name, page, data);
+      } else if (name === "overview") {
+        const data = await api("overview?detail=dashboard", options);
+        if (current()) {
+          results.replaceChildren();
+          renderOverview(data);
+          lastRefresh = new Date().toISOString();
+          showRefreshTime();
+          status("view-status", "");
+        }
       } else {
         const health = await api("health", options);
         if (!current()) continue;
         const latest = await api("overview", options);
-        if (!current()) continue;
-        const observations = name === "overview" ? await api(`observations?limit=${pageSize}`, options) : null;
         if (current()) {
-          status("view-status", "Snapshot loaded · Refresh for current retained state");
-          renderActivity(name, health, latest, observations);
+          status("view-status", "");
+          renderHealth({...health, api: "reachable"}, latest);
         }
       }
     } catch (error) {
-      if (error.status === 401 && !dashboard.hidden) {
+      if (!current()) continue;
+      if (error.status === 401) {
         expire();
-      } else if (error.message === "credential_unavailable" && !dashboard.hidden) {
-        closeView("The local credential file is unavailable. Sign in again when it has been restored.");
-      } else if (current()) {
+      } else if (error.message === "credential_unavailable") {
+        closeView("The local sign-in service is temporarily unavailable. Try again when the API is ready.");
+      } else {
         if (page) page.next = null;
         const stateUnavailable = error.message === "state_unavailable";
-        status("view-status", stateUnavailable ? "The retained database is unavailable or busy. Try Refresh." :
-          "Could not load this view. Check the local API and try Refresh.", true);
-        if (name === "health" && stateUnavailable) renderHealth({database: "unavailable", monitor_liveness: "unknown"});
+        const message = stateUnavailable ? "The retained database is unavailable or busy. Try Refresh." :
+          "Could not load this view. Check the local API and try Refresh.";
+        if (name === "overview" && lastRefresh !== null) showRefreshTime(true);
+        status("view-status", message, true);
+        if (name === "health") renderHealth({
+          api: stateUnavailable ? "reachable" : "unavailable",
+          database: stateUnavailable ? "unavailable" : "unknown",
+          monitor_liveness: "unknown",
+        });
       }
     } finally {
       request = undefined;
@@ -388,10 +452,13 @@ async function refresh() {
   } while (!dashboard.hidden && requestedRevision !== revision);
 }
 
-byId("navigation").addEventListener("click", (event) => {
+function navigate(event) {
   const target = event.target.closest("button[data-view]");
   if (target && target.dataset.view !== view) selectView(target.dataset.view);
-});
+}
+
+byId("navigation").addEventListener("click", navigate);
+results.addEventListener("click", navigate);
 filters.addEventListener("submit", (event) => event.preventDefault());
 filters.addEventListener("change", (event) => {
   const page = pages[view];
@@ -412,7 +479,7 @@ pagination.addEventListener("click", (event) => {
   }
   refresh();
 });
-byId("refresh").addEventListener("click", refresh);
+byId("refresh").addEventListener("click", () => refresh(view === "overview" && lastRefresh !== null));
 byId("sign-out").addEventListener("click", signOut);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && expiresAt && Date.now() >= expiresAt) expire();

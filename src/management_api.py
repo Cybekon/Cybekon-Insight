@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 from http.server import BaseHTTPRequestHandler
+from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 from math import ceil
 from pathlib import Path
@@ -97,6 +98,10 @@ class ManagementServer(TCPServer):
         self.token = token
         self.credential_file = credential_file
         self.sessions: dict[str, float] = {}
+        try:
+            self.application_version = version("cybekon-insight")
+        except PackageNotFoundError:
+            self.application_version = None
         super().__init__((_LOOPBACK, port), _ManagementRequest)
         self.host = f"{_LOOPBACK}:{self.server_address[1]}"
         self.origin = f"http://{self.host}"
@@ -250,6 +255,8 @@ class _ManagementRequest(BaseHTTPRequestHandler):
             if name in FILTERS:
                 limit, before_id, filters = _page_options(name, query)
                 result = state.page(name, limit=limit, before_id=before_id, filters=filters)
+            elif name == "overview" and query == "detail=dashboard":
+                result = state.dashboard_overview()
             elif query_marker:
                 self._error(400, "invalid_query")
                 return
@@ -331,7 +338,7 @@ class _ManagementRequest(BaseHTTPRequestHandler):
         return max(0, ceil(expires - monotonic())) if expires is not None else 0
 
     def _session_info(self, expires_in: int) -> None:
-        self._reply(200, {"expires_in": expires_in, "filters": {
+        self._reply(200, {"expires_in": expires_in, "application_version": self.server.application_version, "filters": {
             name: {key: sorted(values) for key, values in filters.items()} for name, filters in FILTERS.items()
         }})
 
