@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Cybekon Insight</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <noscript><p class="startup">Enable JavaScript to sign in to the local dashboard.</p></noscript>
+  <p id="startup" class="startup" role="status" hidden>Checking for a local session…</p>
+  <main id="login" class="login" hidden>
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Cybekon <strong>Insight</strong></span></div>
+    <section class="login-panel" aria-labelledby="login-title">
+      <h1 id="login-title">Operator sign-in</h1>
+      <p>Enter the access token provisioned for this local API.</p>
+      <form id="login-form" autocomplete="off" method="post">
+        <label for="token">Access token</label>
+        <input id="token" type="password" required maxlength="64" spellcheck="false" autocapitalize="none" autocomplete="off" aria-describedby="login-status">
+        <button id="sign-in" class="primary" type="submit">Sign in</button>
+      </form>
+      <p id="login-status" class="login-status" role="status"></p>
+    </section>
+    <p class="login-note">Local HTTP · Use on a trusted host</p>
+  </main>
+  <div id="dashboard" class="shell" hidden>
+    <a class="skip-link" href="#view-title">Skip to content</a>
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Cybekon <strong>Insight</strong></span></div>
+      <nav id="navigation" aria-label="Dashboard views">
+        <button type="button" data-view="overview" aria-current="page">Overview</button>
+        <button type="button" data-view="observations">Observations</button>
+        <button type="button" data-view="decisions">Response Decisions</button>
+        <button type="button" data-view="notifications">Notifications</button>
+        <button type="button" data-view="health">System Health</button>
+      </nav>
+      <footer class="sidebar-footer"><span class="local-dot" aria-hidden="true"></span> Community · Local read-only</footer>
+    </aside>
+    <main class="workspace" aria-labelledby="view-title">
+      <header class="workspace-header">
+        <div>
+          <h1 id="view-title" tabindex="-1">Overview</h1>
+          <p id="view-description"></p>
+        </div>
+        <div class="actions">
+          <button type="button" id="refresh">Refresh</button>
+          <button type="button" id="sign-out">Sign out</button>
+        </div>
+      </header>
+      <form id="filters" class="filters" aria-label="Filter retained records" hidden></form>
+      <p id="view-status" class="view-status" role="status"></p>
+      <div id="results" aria-busy="false"></div>
+      <nav id="pagination" class="pagination" aria-label="Result pages" hidden>
+        <button type="button" id="first">Newest</button>
+        <button type="button" id="previous">Previous</button>
+        <button type="button" id="next">Older</button>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>

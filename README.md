@@ -31,8 +31,8 @@ reviewed local wheel directory containing the pinned build and runtime
 dependencies, and pass `--no-index --find-links /absolute/wheelhouse`
 to the pip commands. Record the source revision, tool versions, dependency
 hashes and built wheel hash together. The Python wheel includes package
-code, executable metadata and the Apache 2.0 license. Use the reviewed
-source revision for the service and configuration examples.
+code, dashboard assets, executable metadata and the Apache 2.0 license.
+Use the reviewed source revision for the service and configuration examples.
 
 Run the installed monitor from any directory:
 
@@ -98,7 +98,7 @@ relative to the working directory. Use a working directory with access
 restricted to the monitoring account. The database contains original matching
 record text and the local checkpoint.
 
-## Local management API
+## Local dashboard and management API
 
 The installed `cybekon-api` command runs separately from the monitor as
 an unprivileged Linux process. It listens only on IPv4 loopback at
@@ -119,12 +119,33 @@ mkdir -p -m 700 "$operator_dir"
 Both paths must be absolute. The token must contain 64 lowercase hex
 digits with an optional newline. The API requires a regular, singly
 linked token file owned by the API account, mode 0600 or 0400, in its
-private directory. Keep parent directories trusted. To rotate the token,
-stop the API, replace the file with a freshly generated private file, and
-restart it. The prior token remains valid until the old process stops.
+private directory. Keep parent directories trusted. To rotate, atomically
+replace the file with a freshly generated private file in the same directory.
+The API rechecks the file when processing credentials. A changed token or
+an unavailable or unsafe credential file invalidates all sessions.
 
-Every endpoint requires `Authorization: Bearer …`. For example, with
-shell tracing disabled, pass the header to curl through standard input:
+Open `http://127.0.0.1:8765/` in a current desktop browser on the same host
+and enter the provisioned token. Use the exact IP and configured port.
+The dashboard works offline with bundled assets. Overview shows a bounded
+count from the newest retained observation page and the latest recorded
+activity. Observations, Response Decisions and Notifications offer filters
+and cursor pagination. System Health reports database access and recent
+timestamps. Monitor liveness, live delivery status, provider health and
+actual firewall enforcement remain unknown or unavailable. Refresh requests
+a new snapshot. The dashboard performs no background polling. An open page
+detects credential rotation on its next request.
+
+Browser sessions expire 15 minutes after sign-in, regardless of activity.
+The process keeps at most 16 sessions and removes expired entries on a
+successful credential check for sign-in. At capacity, sign out of another
+session or wait for expiry. Sign out revokes the current session and clears
+its cookie. Restarting the process revokes every session. The operator
+token stays out of URLs and browser storage. Browser sign-in and sign-out
+use POST, the exact dashboard origin and a custom request header.
+
+Non-browser clients can continue to use `Authorization: Bearer …`. For
+example, with shell tracing disabled, pass the header to curl through
+standard input:
 
 ```bash
 { printf 'Authorization: Bearer '; cat "$operator_dir/token"; } |
@@ -162,21 +183,23 @@ provider acceptance is a historical outcome, not proof of human receipt.
 
 The listener requires the exact loopback Host, rejects a differing
 Origin and forwarded headers, and enables no CORS. It closes the
-connection after one request, sends non-cacheable JSON and writes no
+connection after one request, uses non-cacheable responses and writes no
 request access log. It serves one connection at a time with a small
-listen backlog. Limits are 8 KiB and 32 fields per header block, about
-two seconds to receive it, 32 KiB of response JSON, a 50 ms SQLite busy
+listen backlog. Limits are 8 KiB and 32 fields per header block, a 64-byte
+login body, about two seconds to receive the headers and body together,
+32 KiB of response JSON, a 50 ms SQLite busy
 timeout and a cooperative 100 ms query budget. Filesystem operations
 can exceed that budget. An inaccessible or busy database returns 503.
 Stop the API with Ctrl+C or Linux SIGTERM. Monitoring continues separately.
 
-Loopback HTTP has no transport encryption and local processes can reach
-the listener. Use it on a trusted host with trusted local accounts.
-Remote access, TLS and service-identity confinement require separate
-review. A future same-origin dashboard needs a short-lived browser
-session with origin and CSRF controls. Keep the long-lived operator
-token out of browser storage. The current API accepts bearer credentials
-only.
+The session cookie uses `Secure`, `HttpOnly`, `SameSite=Strict`, host-only
+scope and the `/api/v1` path. Sign-in requires a browser that accepts a
+Secure cookie on `http://127.0.0.1`. Loopback HTTP has no transport encryption.
+Cookies share host and path scope across ports. Other services on 127.0.0.1
+can receive the cookie if the browser makes a qualifying request to them.
+Use a trusted host, local accounts, browser profile and loopback services.
+Local processes can also contend for the single listener. LAN and public
+access, proxying, TLS and service-identity confinement require separate review.
 
 ## Operational states
 

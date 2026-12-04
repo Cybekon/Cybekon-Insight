@@ -31,5 +31,8 @@ packages = ["cybekon_insight"]
 package-dir = {cybekon_insight = "src"}
 include-package-data = false
 
+[tool.setuptools.package-data]
+cybekon_insight = ["dashboard/index.html", "dashboard/dashboard.css", "dashboard/dashboard.js"]
+
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

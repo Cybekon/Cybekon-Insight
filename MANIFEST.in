@@ -1,5 +1,6 @@
 global-exclude *
 include LICENSE MANIFEST.in README.md pyproject.toml requirements.txt
 include src/*.py
+include src/dashboard/index.html src/dashboard/dashboard.css src/dashboard/dashboard.js
 include examples/cybekon-insight.service examples/monitor.conf
 include examples/cybekon-delivery.service.disabled examples/notification-delivery.conf

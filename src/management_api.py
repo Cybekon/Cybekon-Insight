@@ -6,10 +6,13 @@ import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import sys
 from http.server import BaseHTTPRequestHandler
+from importlib.resources import files
+from math import ceil
 from pathlib import Path
 from socketserver import TCPServer
 from time import monotonic
@@ -26,9 +29,19 @@ _HEADER_COUNT = 32
 _REQUEST_SECONDS = 2.0
 _WRITE_SECONDS = 0.5
 _RESPONSE_BYTES = 32_768
+_SESSION_SECONDS = 900
+_SESSION_LIMIT = 16
+_SESSION_HEADER = "X-Cybekon-Session"
+_SESSION_PATH = _PREFIX + "session"
+_ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+}
 _REQUEST_LINE = re.compile(rb"[A-Z]{1,16} /(?!/)[!-~]{0,1023} HTTP/1\.[01]")
 _HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t -~]*")
 _TOKEN = re.compile(rb"[0-9a-f]{64}\n?")
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def _read_token(path: Path) -> bytes:
@@ -79,12 +92,37 @@ class ManagementServer(TCPServer):
     timeout = 0.2
     allow_reuse_address = sys.platform == "linux"
 
-    def __init__(self, state: ManagementState, token: bytes, port: int):
+    def __init__(self, state: ManagementState, token: bytes, port: int, *, credential_file: Path | None = None):
         self.state = state
         self.token = token
+        self.credential_file = credential_file
+        self.sessions: dict[str, float] = {}
         super().__init__((_LOOPBACK, port), _ManagementRequest)
         self.host = f"{_LOOPBACK}:{self.server_address[1]}"
         self.origin = f"http://{self.host}"
+        # A port-specific name avoids collisions between instances. Cookie delivery still follows host/path scope.
+        self.cookie_name = f"__Secure-cybekon-{self.server_address[1]}"
+
+    def current_token(self) -> bytes:
+        if self.credential_file is not None:
+            try:
+                token = _read_token(self.credential_file)
+            except (OSError, ValueError):
+                self.sessions.clear()
+                raise
+            if not hmac.compare_digest(token, self.token):
+                self.sessions.clear()
+                self.token = token
+        return self.token
+
+    def new_session(self, previous: list[str]) -> str | None:
+        now = monotonic()
+        self.sessions = {key: expiry for key, expiry in self.sessions.items() if expiry > now and key not in previous}
+        if len(self.sessions) >= _SESSION_LIMIT:
+            return None
+        session_id = secrets.token_urlsafe(32)
+        self.sessions[session_id] = now + _SESSION_SECONDS
+        return session_id
 
     def handle_error(self, request, client_address):
         print("[API ERROR] Request processing failed.", file=sys.stderr)
@@ -122,12 +160,12 @@ class _ManagementRequest(BaseHTTPRequestHandler):
                     self._error(400, "invalid_request")
                 return
             wire.extend(part)
-            if len(wire) > _HEADER_BYTES:
+            if wire.find(b"\r\n\r\n", 0, _HEADER_BYTES) < 0 and len(wire) >= _HEADER_BYTES:
                 self._error(431, "headers_too_large")
                 return
         head, _, surplus = bytes(wire).partition(b"\r\n\r\n")
         request, *headers = head.split(b"\r\n")
-        if surplus or not _REQUEST_LINE.fullmatch(request) or len(headers) > _HEADER_COUNT:
+        if not _REQUEST_LINE.fullmatch(request) or len(headers) > _HEADER_COUNT:
             self._error(400, "invalid_request")
             return
         names = {line.partition(b":")[0].lower() for line in headers}
@@ -146,25 +184,64 @@ class _ManagementRequest(BaseHTTPRequestHandler):
         finally:
             self.rfile = original_stream
         if parsed:
-            self._dispatch()
+            self._dispatch(surplus, deadline)
 
-    def _dispatch(self) -> None:
-        if self.headers.get("Host") != self.server.host or self.headers.get("Content-Length", "0") != "0":
+    def _dispatch(self, surplus: bytes, deadline: float) -> None:
+        if self.headers.get("Host") != self.server.host:
             self._error(400, "invalid_request")
             return
         if self.headers.get("Origin", self.server.origin) != self.server.origin:
             self._error(403, "origin_rejected")
             return
-        scheme, _, secret = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(secret.encode("ascii"), self.server.token):
+        length = self.headers.get("Content-Length", "0")
+        if self.path == _SESSION_PATH + "/login" and self.command == "POST":
+            self._login(length, surplus, deadline)
+            return
+        if length != "0" or surplus:
+            self._error(400, "invalid_request")
+            return
+        if self.path in _ASSETS:
+            if self.command != "GET":
+                self._error(405, "method_not_allowed", allow="GET")
+                return
+            filename, content_type = _ASSETS[self.path]
+            data = files(__package__).joinpath("dashboard", filename).read_bytes()
+            self._send(200, data, content_type)
+            return
+        if not self.path.startswith(_PREFIX):
+            self._error(404, "not_found")
+            return
+        if self.path in (_SESSION_PATH + "/login", _SESSION_PATH + "/logout"):
+            if self.command != "POST":
+                self._error(405, "method_not_allowed", allow="POST")
+            elif self._allow_session_post():
+                for session_id in self._session_ids():
+                    self.server.sessions.pop(session_id, None)
+                self._reply(200, {}, cookie=self._cookie("", 0))
+            return
+
+        token = self._current_token()
+        if token is None:
+            return
+        expires_in = self._session_remaining()
+        authorization = self.headers.get("Authorization")
+        if authorization is not None and self.path != _SESSION_PATH:
+            scheme, _, secret = authorization.partition(" ")
+            authenticated = scheme.lower() == "bearer" and hmac.compare_digest(secret.encode("ascii"), token)
+        else:
+            authenticated = expires_in > 0
+        if not authenticated:
             self._error(401, "authentication_required")
             return
         if self.command != "GET":
-            self._error(405, "method_not_allowed")
+            self._error(405, "method_not_allowed", allow="GET")
+            return
+        if self.path == _SESSION_PATH:
+            self._session_info(expires_in)
             return
         route, query_marker, query = self.path.partition("?")
         name = route.removeprefix(_PREFIX)
-        if not route.startswith(_PREFIX) or name not in ("health", "overview", *FILTERS):
+        if name not in ("health", "overview", *FILTERS):
             self._error(404, "not_found")
             return
 
@@ -186,37 +263,119 @@ class _ManagementRequest(BaseHTTPRequestHandler):
             return
         self._reply(200, result)
 
+    def _current_token(self) -> bytes | None:
+        try:
+            return self.server.current_token()
+        except (OSError, ValueError):
+            self._error(503, "credential_unavailable")
+            return None
+
+    def _allow_session_post(self) -> bool:
+        if self.headers.get("Origin") == self.server.origin and self.headers.get(_SESSION_HEADER) == "1":
+            return True
+        self._error(403, "origin_rejected")
+        return False
+
+    def _login(self, length: str, surplus: bytes, deadline: float) -> None:
+        if not self._allow_session_post():
+            return
+        if self.headers.get("Content-Type") != "text/plain":
+            self._error(415, "invalid_content_type")
+            return
+        if length != "64" or len(surplus) > 64:
+            self._error(400, "invalid_request")
+            return
+        body = bytearray(surplus)
+        while len(body) < 64:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                self._error(408, "request_timeout")
+                return
+            self.connection.settimeout(remaining)
+            try:
+                part = self.connection.recv(64 - len(body))
+            except TimeoutError:
+                self._error(408, "request_timeout")
+                return
+            if not part:
+                self._error(400, "invalid_request")
+                return
+            body.extend(part)
+        token = self._current_token()
+        if token is None:
+            return
+        if not hmac.compare_digest(body, token):
+            self._error(401, "authentication_required")
+            return
+        session_id = self.server.new_session(self._session_ids())
+        if session_id is None:
+            self._error(503, "session_capacity")
+            return
+        self._reply(200, {"expires_in": _SESSION_SECONDS}, cookie=self._cookie(session_id, _SESSION_SECONDS))
+
+    def _cookie(self, value: str, max_age: int) -> str:
+        return (f"{self.server.cookie_name}={value}; Max-Age={max_age}; Path={_PREFIX.rstrip('/')}"
+                "; Secure; HttpOnly; SameSite=Strict")
+
+    def _session_ids(self) -> list[str]:
+        pairs = (part.strip().partition("=") for part in self.headers.get("Cookie", "").split(";"))
+        return [value for name, _, value in pairs if name == self.server.cookie_name]
+
+    def _session_remaining(self) -> int:
+        if self.headers.get(_SESSION_HEADER) != "1":
+            return 0
+        ids = self._session_ids()
+        if len(ids) != 1 or not _SESSION_ID.fullmatch(ids[0]):
+            return 0
+        expires = self.server.sessions.get(ids[0])
+        return max(0, ceil(expires - monotonic())) if expires is not None else 0
+
+    def _session_info(self, expires_in: int) -> None:
+        self._reply(200, {"expires_in": expires_in, "filters": {
+            name: {key: sorted(values) for key, values in filters.items()} for name, filters in FILTERS.items()
+        }})
+
     def send_error(self, code, message=None, explain=None):
         self._error(400, "invalid_request")
 
-    def _error(self, status: int, code: str) -> None:
-        self._reply(status, {"error": code})
+    def _error(self, status: int, code: str, *, allow: str | None = None) -> None:
+        self._reply(status, {"error": code}, allow=allow)
 
-    def _reply(self, status: int, content: dict) -> None:
+    def _reply(self, status: int, content: dict, *, allow: str | None = None, cookie: str | None = None) -> None:
         data = json.dumps(content, separators=(",", ":")).encode("ascii")
         if len(data) > _RESPONSE_BYTES:
             status, data = 503, b'{"error":"response_limit"}'
+        self._send(status, data, "application/json", allow=allow, cookie=cookie)
+
+    def _send(self, status: int, data: bytes, content_type: str, *,
+              allow: str | None = None, cookie: str | None = None) -> None:
         self.connection.settimeout(_WRITE_SECONDS)
         self.send_response_only(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        if content_type.startswith("text/html"):
+            policy += "; script-src 'self'; style-src 'self'; connect-src 'self'"
+        self.send_header("Content-Security-Policy", policy)
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Referrer-Policy", "no-referrer")
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
-        if status == 405:
-            self.send_header("Allow", "GET")
+        if allow:
+            self.send_header("Allow", allow)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Serve the local read-only management API.", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="Serve the local read-only API and dashboard.", allow_abbrev=False)
     parser.add_argument("--state-dir", required=True, type=Path, help="Absolute existing monitor state directory")
     parser.add_argument("--credential-file", required=True, type=Path, help="Absolute protected operator token file")
     parser.add_argument("--port", default="8765", help="Port on 127.0.0.1 (default 8765)")
@@ -244,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     def serve(stop_requested):
-        with ManagementServer(state, token, port) as server:
+        with ManagementServer(state, token, port, credential_file=args.credential_file) as server:
             print(f"[API] Listening on {server.origin}.", flush=True)
             while not stop_requested():
                 server.handle_request()

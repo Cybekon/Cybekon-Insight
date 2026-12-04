@@ -28,8 +28,8 @@ _ROUTES = ("health", "overview", "observations", "decisions", "notifications")
 
 
 @contextmanager
-def serve(directory):
-    with api.ManagementServer(ManagementState(directory), _TOKEN, 0) as server:
+def serve(directory, **options):
+    with api.ManagementServer(ManagementState(directory), _TOKEN, 0, **options) as server:
         owner = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         owner.start()
         try:
@@ -40,12 +40,12 @@ def serve(directory):
             assert not owner.is_alive()
 
 
-def get(server, route, *, method="GET", token=_TOKEN, headers=None):
+def get(server, route, *, method="GET", token=_TOKEN, headers=None, body=None):
     headers = dict(headers or {})
     if token is not None:
         headers["Authorization"] = "Bearer " + token.decode("ascii")
     with closing(HTTPConnection(*server.server_address, timeout=3)) as client:
-        client.request(method, "/api/v1/" + route, headers=headers)
+        client.request(method, "/api/v1/" + route, headers=headers, body=body)
         response = client.getresponse()
         data = response.read()
         return response.status, dict(response.getheaders()), json.loads(data) if data else None
@@ -238,3 +238,162 @@ def test_cli_refuses_bind_overrides_and_unsupported_platform(tmp_path, monkeypat
     assert api.main(args) == 2
     assert "unprivileged Linux account" in capsys.readouterr().err
     assert not list(tmp_path.iterdir())
+
+
+def browser_request(server, route, *, method="GET", cookie=None, body=None, headers=None):
+    browser_headers = {"Origin": server.origin, "X-Cybekon-Session": "1"}
+    if cookie is not None:
+        browser_headers["Cookie"] = cookie
+    if body is not None:
+        browser_headers["Content-Type"] = "text/plain"
+    browser_headers.update(headers or {})
+    return get(server, route, method=method, token=None, headers=browser_headers, body=body)
+
+
+def login(server, *, cookie=None, body=_TOKEN):
+    return browser_request(server, "session/login", method="POST", cookie=cookie, body=body)
+
+
+def test_browser_session_cookie_fixation_and_logout(tmp_path, capsys):
+    SecurityDB(tmp_path)
+    with serve(tmp_path) as server:
+        planted = f"{server.cookie_name}={'a' * 43}"
+        assert browser_request(server, "overview", cookie=planted)[0] == 401
+        assert login(server, body=b"f" * 64)[0] == 401
+        status, headers, payload = login(server, cookie=planted)
+        assert status == 200 and payload == {"expires_in": 900}
+        cookie, *attributes = headers["Set-Cookie"].split("; ")
+        assert set(attributes) == {"Max-Age=900", "Path=/api/v1", "Secure", "HttpOnly", "SameSite=Strict"}
+        name, identifier = cookie.split("=")
+        assert name == server.cookie_name and api._SESSION_ID.fullmatch(identifier)
+        assert cookie != planted and identifier.encode() != _TOKEN
+        assert browser_request(server, "session", cookie=cookie)[2]["filters"]["observations"] == {
+            "rule_family": sorted(api.FILTERS["observations"]["rule_family"]),
+        }
+        for route in _ROUTES:
+            assert browser_request(server, route, cookie=cookie)[0] == 200
+            assert get(server, route, token=None, headers={"Cookie": cookie})[0] == 401
+        assert browser_request(server, "overview", cookie=f"{cookie}; {planted}")[0] == 401
+        assert get(server, "overview", token=b"f" * 64, headers={"Cookie": cookie, "X-Cybekon-Session": "1"})[0] == 401
+        assert browser_request(server, "session/logout", cookie=cookie)[0] == 405
+        assert browser_request(server, "health", cookie=cookie)[0] == 200
+
+        replacement = login(server, cookie=cookie)[1]["Set-Cookie"].split(";", 1)[0]
+        assert replacement != cookie
+        assert browser_request(server, "health", cookie=cookie)[0] == 401
+        result = browser_request(server, "session/logout", method="POST", cookie=f"{replacement}; {planted}")
+        assert result[0] == 200 and "Max-Age=0; Path=/api/v1" in result[1]["Set-Cookie"]
+        assert browser_request(server, "health", cookie=replacement)[0] == 401
+        assert get(server, "health")[0] == 200
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
+def test_session_capacity_expiry_and_restart(tmp_path, monkeypatch):
+    SecurityDB(tmp_path)
+    now = 0.0
+    monkeypatch.setattr(api, "monotonic", lambda: now)
+    with serve(tmp_path) as server:
+        cookies = {login(server)[1]["Set-Cookie"].split(";", 1)[0] for _ in range(api._SESSION_LIMIT)}
+        assert len(cookies) == 16
+        assert login(server)[2] == {"error": "session_capacity"}
+        cookie = cookies.pop()
+        now = 899.0
+        assert browser_request(server, "session", cookie=cookie)[2]["expires_in"] == 1
+        now = 900.0
+        assert browser_request(server, "health", cookie=cookie)[0] == 401
+        replacement = login(server)[1]["Set-Cookie"].split(";", 1)[0]
+        assert len(server.sessions) == 1
+        assert browser_request(server, "health", cookie=replacement)[0] == 200
+    with serve(tmp_path) as restarted:
+        # Match the cookie name as if the listener restarted on its original port.
+        restarted.cookie_name = server.cookie_name
+        assert browser_request(restarted, "health", cookie=replacement)[0] == 401
+        assert get(restarted, "health")[0] == 200
+
+
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() == 0, reason="unprivileged Linux file permissions")
+def test_credential_rotation_revokes_sessions_and_fails_closed(tmp_path):
+    SecurityDB(tmp_path)
+    private = tmp_path / "operator"
+    private.mkdir(mode=0o700)
+    token_file = private / "token"
+    token_file.write_bytes(_TOKEN)
+    token_file.chmod(0o600)
+    new_token = b"fe" * 32
+    with serve(tmp_path, credential_file=token_file) as server:
+        old = login(server)[1]["Set-Cookie"].split(";", 1)[0]
+        replacement = private / "new"
+        replacement.write_bytes(new_token)
+        replacement.chmod(0o600)
+        replacement.replace(token_file)
+        assert browser_request(server, "health", cookie=old)[0] == 401
+        assert get(server, "health")[0] == 401
+        assert get(server, "health", token=new_token)[0] == 200
+        active = login(server, body=new_token)[1]["Set-Cookie"].split(";", 1)[0]
+        token_file.chmod(0o644)
+        assert browser_request(server, "health", cookie=active)[2] == {"error": "credential_unavailable"}
+        token_file.chmod(0o600)
+        assert browser_request(server, "health", cookie=active)[0] == 401
+        assert get(server, "health", token=new_token)[0] == 200
+
+
+def test_browser_posts_require_exact_origin_and_csrf_header(tmp_path):
+    SecurityDB(tmp_path)
+    with serve(tmp_path) as server:
+        cookie = login(server)[1]["Set-Cookie"].split(";", 1)[0]
+        headers = {"X-Cybekon-Session": "1", "Content-Type": "text/plain"}
+        assert get(server, "session/login", method="POST", token=None, headers=headers, body=_TOKEN)[0] == 403
+        assert get(server, "session/logout", method="POST", token=None, headers={**headers, "Cookie": cookie})[0] == 403
+        for header in ({"Origin": "null"}, {"Origin": "http://127.0.0.1:1"}, {"X-Cybekon-Session": ""}):
+            assert browser_request(server, "session/login", method="POST", body=_TOKEN, headers=header)[0] == 403
+            assert browser_request(server, "session/logout", method="POST", cookie=cookie, headers=header)[0] == 403
+            assert browser_request(server, "health", cookie=cookie)[0] == 200
+        assert browser_request(server, "session/login")[0] == 405
+        assert browser_request(server, "session/logout", method="POST", cookie=cookie, body=b"x")[0] == 400
+        assert browser_request(server, "health", cookie=cookie)[0] == 200
+
+
+def test_login_body_has_bounded_unambiguous_framing(tmp_path, monkeypatch):
+    SecurityDB(tmp_path)
+    monkeypatch.setattr(api, "_REQUEST_SECONDS", 0.3)
+    with serve(tmp_path) as server:
+        start = (f"POST /api/v1/session/login HTTP/1.1\r\nHost: {server.host}\r\nOrigin: {server.origin}\r\n"
+                 "X-Cybekon-Session: 1\r\nContent-Type: text/plain\r\n").encode("ascii")
+        length = b"Content-Length: 64\r\n"
+        assert raw(server, start + b"Content-Length: 1000000\r\n\r\n") == 400
+        assert raw(server, start + b"Content-Length: +64\r\n\r\n") == 400
+        assert raw(server, start + length + length + b"\r\n") == 400
+        assert raw(server, start + length + b"Transfer-Encoding: chunked\r\n\r\n") == 400
+        assert raw(server, start + length + b"Expect: 100-continue\r\n\r\n") == 400
+        assert raw(server, start + length + f"Origin: {server.origin}\r\n\r\n".encode()) == 400
+        assert raw(server, start + length + b"\r\n" + _TOKEN + b"extra") == 400
+        assert raw(server, start + length + b"\r\n" + _TOKEN[:-1]) == 408
+        assert browser_request(server, "session/login", method="POST", body=_TOKEN,
+                               headers={"Content-Type": "application/x-www-form-urlencoded"})[0] == 415
+        assert login(server)[0] == 200
+
+
+def test_static_asset_allowlist_and_security_headers(tmp_path):
+    SecurityDB(tmp_path)
+    with serve(tmp_path) as server, closing(HTTPConnection(*server.server_address, timeout=3)) as client:
+        for path, mime in (("/", "text/html"), ("/dashboard.css", "text/css"), ("/dashboard.js", "text/javascript")):
+            client.request("GET", path)
+            response = client.getresponse()
+            data = response.read()
+            assert response.status == 200
+            assert response.getheader("Content-Type") == mime + "; charset=utf-8"
+            assert response.getheader("Cache-Control") == "no-store"
+            assert response.getheader("X-Content-Type-Options") == "nosniff"
+            assert response.getheader("X-Frame-Options") == "DENY"
+            assert response.getheader("Referrer-Policy") == "no-referrer"
+            assert response.getheader("Access-Control-Allow-Origin") is None
+            assert _TOKEN not in data
+            policy = response.getheader("Content-Security-Policy")
+            assert "frame-ancestors 'none'" in policy and "form-action 'none'" in policy
+            assert "unsafe-inline" not in policy and "unsafe-eval" not in policy
+        for path in ("/../dashboard.js", "/%2e%2e/.development/TASKS.md", "/dashboard.js?x=1", "/src/dashboard/index.html"):
+            client.request("GET", path)
+            response = client.getresponse()
+            assert response.status == 404
+            assert response.read() == b'{"error":"not_found"}'
