@@ -17,7 +17,7 @@ from unittest.mock import Mock
 import dotenv
 import pytest
 
-from src import blocker, correlation, database, monitor, retention
+from src import blocker, correlation, database, monitor, monitor_cli, retention
 from src.database import SecurityDB
 from src.response_policy import ResponsePolicy
 
@@ -559,17 +559,23 @@ def test_linux_sigterm_stops_cleanly_and_restores_handler(
     [
         ("log", 0o000, "access denied"),
         ("directory", 0o500, "access denied"),
+        ("resumed_directory", 0o500, "access denied"),
         ("database", 0o400, "SQLite cannot open writable state"),
     ],
 )
 def test_unprivileged_linux_permission_failures(
-    restricted_path, mode, diagnostic, isolated_monitor, capsys
+    restricted_path, mode, diagnostic, isolated_monitor, monkeypatch, capsys
 ):
     if restricted_path == "log":
         path = isolated_monitor
     elif restricted_path == "directory":
         path = DATABASE.parent
         path.mkdir(mode=0o700)
+    elif restricted_path == "resumed_directory":
+        append_at_first_poll(monkeypatch, isolated_monitor, [])
+        assert monitor_cli.main() == 0
+        assert "Monitoring ready" in capsys.readouterr().out
+        path = DATABASE.parent
     else:
         SecurityDB()
         path = DATABASE

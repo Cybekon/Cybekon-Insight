@@ -123,6 +123,11 @@ def prepare_state(folder: str | os.PathLike[str], filename: str, *, create: bool
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or _is_reparse_point(info):
         raise StorageSchemaError("SQLite state requires a real, trusted directory.")
+    # Resuming a checkpoint can reach readiness before SQLite creates a journal.
+    if create and os.name == "posix" and not os.access(
+        directory, os.W_OK | os.X_OK, effective_ids=os.access in os.supports_effective_ids,
+    ):
+        raise PermissionError("SQLite state directory must be writable and searchable.")
     directory_mode = info.st_mode
     path = directory / filename
     sidecars = [
