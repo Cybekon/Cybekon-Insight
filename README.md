@@ -106,17 +106,47 @@ record text and the local checkpoint.
 The installed `cybekon-api` command runs separately from the monitor as
 an unprivileged Linux process. It listens only on IPv4 loopback at
 `127.0.0.1:8765` by default. Choose another local port with `--port`
-(1024–65535). Start it explicitly after the monitor has created state.
+(1024–65535). The API forwards authenticated data requests to a local
+systemd socket-activated reader. The API can serve the sign-in page while
+the reader or the monitor database is unavailable.
 
-Create a dedicated directory owned by the account running the API and
-keep it private. Generate one random bearer token and keep it out of
-shell tracing, process arguments and URLs:
+Use the [candidate socket and service profiles](examples/cybekon-insight-reader.socket)
+with the [reader unit](examples/cybekon-insight-reader.service) and
+[API unit](examples/cybekon-insight-api.service) as deployment inputs.
+The Lane B candidate requires separate accounts and primary groups for
+the API, reader and monitor. The monitor owns a dedicated publication
+directory at `/run/cybekon-insight-publication` with the reader's group
+and mode `2750`. The reader has no supplementary groups. Its unit mounts
+the publication read-only and denies access to the private monitor state.
+The API cannot open either directory. Systemd owns
+`/run/cybekon-insight-reader.sock` and grants connection access to the
+API group.
+
+The [Lane B monitor drop-in](examples/cybekon-insight-monitor-lane-b.conf)
+enables the publisher for a fresh synthetic state directory. The monitor
+connects to the [coordination socket](examples/cybekon-insight-coordinator.socket),
+which permits only the monitor group to connect. The reader accepts the
+monitor's kernel identity and passes prepared replies through that
+connection. The monitor verifies the API connection and enqueues its
+reply only while the matching generation is live. HTTP delivery is
+qualified separately.
+
+The private database has one supervised monitor writer. The publisher
+tracks bounded appends and scheduled maintenance and exposes only
+sanitized fields. Unclassified writes, lost authority and expiry fence
+replies. The publisher keeps the 64 MiB image limit, one-second
+generation age and 100 ms reader deadline. The writer marker persists
+across shutdown. A restart can continue monitoring with management data
+unavailable pending a verified handoff. This opt-in profile requires
+installed qualification before deployment.
+
+Keep the token out of shell tracing, process arguments and URLs.
+With that socket and credential provisioned, the command for the API
+account is:
 
 ```bash
-operator_dir="$HOME/.config/cybekon-insight/operator"
-mkdir -p -m 700 "$operator_dir"
-(umask 077; set -C; python3 -c 'import secrets; print(secrets.token_hex(32))' > "$operator_dir/token")
-"$app_bin/cybekon-api" --state-dir "$state_dir" --credential-file "$operator_dir/token"
+operator_dir=/etc/cybekon-insight-api
+"$app_bin/cybekon-api" --reader-socket /run/cybekon-insight-reader.sock --credential-file "$operator_dir/token"
 ```
 
 Both paths must be absolute. The token must contain 64 lowercase hex
@@ -182,14 +212,16 @@ reaches the cap, its counts are lower bounds and `complete` is false.
 The counts cover no time window and provide no lifetime totals. A failed
 snapshot returns a sanitized error with no counts.
 
-The API uses an existing schema 5 database in rollback-journal mode.
-Each request opens a short read-only, query-only connection. Keep the
-state directory and its parents trusted, and keep the monitor as the
-database writer. The API neither migrates state nor reads response
-recovery snapshots. Raw log lines, private paths, credentials and
-executor grants are outside the response fields. Source addresses are
-sensitive. A simulated decision records no real firewall effect, and
-provider acceptance is a historical outcome, not proof of human receipt.
+The reader shares the trusted monitor identity. Its service mounts the
+monitor state read-only and opens a short query-only transaction against
+the existing schema 5 rollback-journal database. Keep state and its
+parents trusted and give the dedicated API identity access only to the
+management socket and its own credential. The reader checks the API
+peer's kernel credentials before reading an operation and closes SQLite
+before replying. Raw log lines, private paths, credentials and executor
+grants are outside the response fields. Source addresses are sensitive.
+A simulated decision records no real firewall effect, and provider
+acceptance is a historical outcome, not proof of human receipt.
 
 The listener requires the exact loopback Host, rejects a differing
 Origin and forwarded headers, and enables no CORS. It closes the
@@ -197,9 +229,12 @@ connection after one request, uses non-cacheable responses and writes no
 request access log. It serves one connection at a time with a small
 listen backlog. Limits are 8 KiB and 32 fields per header block, a 64-byte
 login body, about two seconds to receive the headers and body together,
-32 KiB of response JSON, a 50 ms SQLite busy
-timeout and a cooperative 100 ms query budget. Filesystem operations
-can exceed that budget. An inaccessible or busy database returns 503.
+and 32 KiB of response JSON. The local reader handles one connection at
+a time, with up to five query starts per second and an initial burst of
+two. It uses a 50 ms SQLite busy timeout and a cooperative 100 ms query
+budget. The API bounds the local exchange to 300 ms. Filesystem operations
+can exceed the query budget. A busy or unavailable source or reader
+returns HTTP 503 with `state_unavailable`.
 Stop the API with Ctrl+C or Linux SIGTERM. Monitoring continues separately.
 
 The session cookie uses `Secure`, `HttpOnly`, `SameSite=Strict`, host-only

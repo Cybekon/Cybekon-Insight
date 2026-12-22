@@ -1,0 +1,16 @@
+[Unit]
+Description=Cybekon Insight Community management reader socket
+
+[Socket]
+ListenSequentialPacket=/run/cybekon-insight-reader.sock
+FileDescriptorName=management
+SocketUser=root
+SocketGroup=cybekon-insight-api
+SocketMode=0660
+Accept=no
+Backlog=4
+FlushPending=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

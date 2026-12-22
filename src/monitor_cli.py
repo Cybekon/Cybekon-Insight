@@ -1,5 +1,6 @@
 import argparse
 import errno
+import os
 import signal
 import sqlite3
 import sys
@@ -22,6 +23,8 @@ from .sqlite_state import storage_diagnostic
 
 def main(
     *, state_dir: Path | None = None, stop_requested: Callable[[], bool] = lambda: False,
+    publish: Callable[[], None] | None = None,
+    idle_wait: Callable[[float], None] | None = None,
 ) -> int:
     try:
         config = load_config(require_absolute_log=state_dir is not None)
@@ -60,11 +63,14 @@ def main(
             db.response_maintenance.run_if_due()
             if db.notifications.maintain_if_due():
                 db.notifications.report_monitor_health(notification_mode)
+            if publish is not None:
+                publish()
 
         maintain()
         with closing(tail_file(
             log_path, saved, db.advance_checkpoint, on_idle=maintain,
             stop_requested=stop_requested,
+            idle_wait=idle_wait,
         )) as records:
             for record in records:
                 if stop_requested():
@@ -161,5 +167,52 @@ def run_with_shutdown(start: Callable[[Callable[[], bool]], int]) -> int:
 def run_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Monitor a local security log.", allow_abbrev=False)
     parser.add_argument("--state-dir", required=True, type=absolute_state_directory)
+    parser.add_argument("--publication-dir", type=absolute_state_directory)
+    parser.add_argument("--reader-user")
+    parser.add_argument("--api-user")
+    parser.add_argument("--reader-socket", type=Path)
+    parser.add_argument("--coordination-socket", type=Path)
     args = parser.parse_args(argv)
-    return run_with_shutdown(lambda stopping: main(state_dir=args.state_dir, stop_requested=stopping))
+    publication_options = (args.publication_dir, args.reader_user, args.api_user,
+                           args.reader_socket, args.coordination_socket)
+    if any(publication_options) and not all(publication_options):
+        parser.error("Provide all Lane B publication and coordination options together.")
+
+    def monitor(stopping) -> int:
+        if args.publication_dir is None:
+            return main(state_dir=args.state_dir, stop_requested=stopping)
+        if sys.platform != "linux" or os.geteuid() == 0:
+            parser.error("Lane B publication requires an unprivileged Linux monitor.")
+        import pwd
+
+        from .management_coordination import ReplyCoordinator
+        from .management_ipc import valid_socket_path
+        from .management_publication import PublicationWriter, _tick
+
+        try:
+            reader = pwd.getpwnam(args.reader_user)
+            api = pwd.getpwnam(args.api_user)
+            if (len({0, os.geteuid(), reader.pw_uid, api.pw_uid}) != 4
+                    or len({0, os.getegid(), reader.pw_gid, api.pw_gid}) != 4
+                    or {reader.pw_gid, api.pw_gid}.intersection(os.getgroups())
+                    or not valid_socket_path(args.reader_socket) or not valid_socket_path(args.coordination_socket)
+                    or args.reader_socket == args.coordination_socket):
+                raise ValueError("Invalid Lane B identities or socket paths.")
+            publication = PublicationWriter(args.state_dir, args.publication_dir, reader.pw_gid)
+            coordinator = ReplyCoordinator(
+                args.coordination_socket, args.reader_socket, (api.pw_uid, api.pw_gid),
+                (reader.pw_uid, reader.pw_gid), publication.expires_at, _tick,
+            )
+
+            def publish() -> None:
+                publication.publish_if_due()
+                coordinator.service()
+
+            with publication.supervise(), closing(coordinator):
+                return main(state_dir=args.state_dir, stop_requested=stopping,
+                            publish=publish, idle_wait=coordinator.wait)
+        except (KeyError, OSError, ValueError):
+            print("[CONFIG ERROR] Cannot supervise the Lane B publication.", file=sys.stderr)
+            return 2
+
+    return run_with_shutdown(monitor)

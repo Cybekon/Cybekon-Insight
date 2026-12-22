@@ -15,6 +15,7 @@ from .provider_control import (
     HoldControlError, HoldReason, HoldRelease, ProviderStatus, extend_pause,
     prepare_provider_schema, read_provider_status, release_hold, set_hold, valid_hold_id,
 )
+from .publication_guard import track_publication_keys
 from .sqlite_state import StorageSchemaError, run_sqlite, utc_text
 
 
@@ -299,26 +300,31 @@ class NotificationStore:
         obsolete = utc_text(now - OUTCOME_AGE)
 
         def maintain_queue(connection: sqlite3.Connection) -> tuple[int, int]:
+            expiring = f"""
+                SELECT id FROM notification_intents
+                WHERE state IN {_DUE_STATES} AND created_at <= ?
+                ORDER BY created_at, id LIMIT ?
+            """
+            track_publication_keys(connection, "notifications", expiring, (cutoff, MAINTENANCE_BATCH))
             expired = connection.execute(f"""
                 UPDATE notification_intents
                 SET state = 'permanent_failure', failure_category = 'expired',
                     updated_at = ?, next_attempt_at = NULL
-                WHERE id IN (
-                    SELECT id FROM notification_intents
-                    WHERE state IN {_DUE_STATES} AND created_at <= ?
-                    ORDER BY created_at, id LIMIT ?
-                )
+                WHERE id IN ({expiring})
             """, (utc_text(now), cutoff, MAINTENANCE_BATCH)).rowcount
+            deleting = f"""
+                SELECT id FROM notification_intents
+                WHERE state IN {_TERMINAL} AND updated_at < ?
+                ORDER BY updated_at, id LIMIT ?
+            """
+            track_publication_keys(connection, "notifications", deleting, (obsolete, MAINTENANCE_BATCH))
             removed = connection.execute(f"""
-                DELETE FROM notification_intents WHERE id IN (
-                    SELECT id FROM notification_intents
-                    WHERE state IN {_TERMINAL} AND updated_at < ?
-                    ORDER BY updated_at, id LIMIT ?
-                )
+                DELETE FROM notification_intents WHERE id IN ({deleting})
             """, (obsolete, MAINTENANCE_BATCH)).rowcount
             return expired, removed
 
-        return run_sqlite(self._uri, "notification maintenance", maintain_queue, write=True)
+        return run_sqlite(self._uri, "notification maintenance", maintain_queue, write=True,
+                          publication_kind="maintenance")
 
     def maintain_if_due(self) -> bool:
         tick = monotonic()

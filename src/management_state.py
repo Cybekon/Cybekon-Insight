@@ -9,14 +9,13 @@ from time import monotonic
 from .addresses import canonical_address
 from .database import SCHEMA_VERSION, STATE_FILENAME, validate_current_schema
 from .events import RULE_FAMILIES
+from .management_ipc import FILTERS, MAX_ROW_ID, PAGE_LIMIT
 from .notifications import DeliveryState, TransportResult
 from .response_evidence import SimulationOutcome
 from .response_policy import DecisionReason, ResponseMode
 from .sqlite_state import StorageSchemaError, prepare_state
 
 
-PAGE_LIMIT = 50
-MAX_ROW_ID = (1 << 63) - 1
 _SCAN_LIMIT = 200
 _SUMMARY_LIMIT = 501
 _ACTIVITY_LIMIT = 8
@@ -29,11 +28,6 @@ _FAILURES = frozenset(result.value for result in TransportResult) | {"expired", 
 _DECISIONS = {"withheld", "eligible_for_simulation"}
 _MODES = frozenset(mode.value for mode in ResponseMode)
 _REASONS = frozenset(reason.value for reason in DecisionReason)
-FILTERS = {
-    "observations": {"rule_family": _FAMILIES},
-    "decisions": {"rule_family": _FAMILIES, "outcome": _SIMULATION_OUTCOMES},
-    "notifications": {"rule_family": _FAMILIES, "state": _DELIVERY_STATES},
-}
 _UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}"
                             r"(?:\.[0-9]{6})?(?:\+00:00|Z)?")
 

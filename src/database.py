@@ -15,6 +15,7 @@ from .response_evidence import (
 )
 from .response_policy import ResponsePolicy
 from .retention import RETENTION_BATCH_SIZE
+from .publication_guard import track_publication_keys
 from .sqlite_state import StorageSchemaError, prepare_state, run_sqlite, utc_text
 
 
@@ -218,7 +219,7 @@ class SecurityDB:
 
     def setup_db(self) -> None:
         """Upgrade supported state without rewriting its observations or checkpoint."""
-        run_sqlite(self._uri, "schema initialization", _upgrade_schema, write=True)
+        run_sqlite(self._uri, "schema initialization", _upgrade_schema, write=True, publication_kind="schema")
 
     @staticmethod
     def _read_checkpoint(connection: sqlite3.Connection) -> Checkpoint | None:
@@ -241,7 +242,7 @@ class SecurityDB:
     def advance_checkpoint(self, progress: Progress) -> None:
         run_sqlite(
             self._uri, "checkpoint update", lambda connection: self._advance(connection, progress),
-            write=True,
+            write=True, affects_publication=False,
         )
 
     def purge_expired(self, cutoff: datetime) -> int:
@@ -249,12 +250,13 @@ class SecurityDB:
         upper = utc_text(cutoff)
 
         def purge(connection: sqlite3.Connection) -> int:
+            track_publication_keys(connection, "observations", _SELECT_EXPIRED, (upper, RETENTION_BATCH_SIZE))
             return connection.execute(
                 f"DELETE FROM alerts WHERE id IN ({_SELECT_EXPIRED})",
                 (upper, RETENTION_BATCH_SIZE),
             ).rowcount
 
-        return run_sqlite(self._uri, "retention cleanup", purge, write=True)
+        return run_sqlite(self._uri, "retention cleanup", purge, write=True, publication_kind="maintenance")
 
     def record_and_count(
         self,
@@ -331,7 +333,7 @@ class SecurityDB:
             return RecordedObservation(count, response), disposition
 
         observation, disposition = run_sqlite(
-            self._uri, "observation and checkpoint commit", record, write=True,
+            self._uri, "observation and checkpoint commit", record, write=True, publication_kind="append",
         )
         self.notifications.note_admission(disposition)
         if disposition == EnqueueOutcome.QUEUED:

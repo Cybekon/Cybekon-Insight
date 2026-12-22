@@ -1,0 +1,14 @@
+[Unit]
+Description=Cybekon Insight management reply coordination socket
+
+[Socket]
+ListenSequentialPacket=/run/cybekon-insight-coordinator.sock
+FileDescriptorName=coordination
+Service=cybekon-insight-reader.service
+SocketUser=root
+SocketGroup=cybekon-insight
+SocketMode=0660
+Accept=no
+Backlog=1
+FlushPending=yes
+RemoveOnStop=yes

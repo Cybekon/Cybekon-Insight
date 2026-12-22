@@ -14,6 +14,7 @@ import pytest
 from src import management_api as api, management_state
 from src.database import SecurityDB
 from src.events import DetectionEvent
+from src.management_ipc import StateUnavailable
 from src.management_state import ManagementState
 from src.notifications import TransportResult, dispatch_once
 from src.response_policy import ResponseMode, ResponsePolicy
@@ -29,7 +30,19 @@ _ROUTES = ("health", "overview", "observations", "decisions", "notifications")
 
 @contextmanager
 def serve(directory, **options):
-    with api.ManagementServer(ManagementState(directory), _TOKEN, 0, **options) as server:
+    state = ManagementState(directory)
+
+    def read(operation, **parameters):
+        try:
+            if operation in api.FILTERS:
+                return state.page(operation, **parameters)
+            if operation == "overview_dashboard":
+                return state.dashboard_overview()
+            return getattr(state, operation)()
+        except (sqlite3.Error, OSError):
+            raise StateUnavailable from None
+
+    with api.ManagementServer(read, _TOKEN, 0, **options) as server:
         owner = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         owner.start()
         try:
@@ -301,8 +314,9 @@ def test_credential_checks_permissions_type_and_links(tmp_path):
 
 
 def test_cli_refuses_bind_overrides_and_unsupported_platform(tmp_path, monkeypatch, capsys):
-    args = ["--state-dir", str(tmp_path / "state"), "--credential-file", str(tmp_path / "token")]
+    args = ["--reader-socket", tmp_path.anchor + "reader.sock", "--credential-file", str(tmp_path / "token")]
     assert api.main(args + ["--bind", "0.0.0.0"]) == 2
+    assert api.main(args + ["--state-dir", str(tmp_path / "monitor")]) == 2
     assert "0.0.0.0" not in capsys.readouterr().err
     monkeypatch.setattr(api.sys, "platform", "win32")
     assert api.main(args) == 2

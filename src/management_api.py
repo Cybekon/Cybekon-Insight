@@ -7,9 +7,9 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import stat
 import sys
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
@@ -19,7 +19,9 @@ from socketserver import TCPServer
 from time import monotonic
 from urllib.parse import parse_qsl
 
-from .management_state import FILTERS, MAX_ROW_ID, PAGE_LIMIT, ManagementState
+from .management_ipc import (
+    FILTERS, MAX_ROW_ID, PAGE_LIMIT, RESPONSE_BYTES, ReaderClient, ResponseLimit, StateUnavailable, valid_socket_path,
+)
 from .monitor_cli import run_with_shutdown
 
 
@@ -29,7 +31,6 @@ _HEADER_BYTES = 8_192
 _HEADER_COUNT = 32
 _REQUEST_SECONDS = 2.0
 _WRITE_SECONDS = 0.5
-_RESPONSE_BYTES = 32_768
 _SESSION_SECONDS = 900
 _SESSION_LIMIT = 16
 _SESSION_HEADER = "X-Cybekon-Session"
@@ -95,8 +96,8 @@ class ManagementServer(TCPServer):
     timeout = 0.2
     allow_reuse_address = sys.platform == "linux"
 
-    def __init__(self, state: ManagementState, token: bytes, port: int, *, credential_file: Path | None = None):
-        self.state = state
+    def __init__(self, read: Callable[..., dict], token: bytes, port: int, *, credential_file: Path | None = None):
+        self.read = read
         self.token = token
         self.credential_file = credential_file
         self.sessions: dict[str, float] = {}
@@ -252,22 +253,24 @@ class _ManagementRequest(BaseHTTPRequestHandler):
             self._error(404, "not_found")
             return
 
-        state = self.server.state
         try:
             if name in FILTERS:
                 limit, before_id, filters = _page_options(name, query)
-                result = state.page(name, limit=limit, before_id=before_id, filters=filters)
+                result = self.server.read(name, limit=limit, before_id=before_id, filters=filters)
             elif name == "overview" and query == "detail=dashboard":
-                result = state.dashboard_overview()
+                result = self.server.read("overview_dashboard")
             elif query_marker:
                 self._error(400, "invalid_query")
                 return
             else:
-                result = state.health() if name == "health" else state.overview()
+                result = self.server.read(name)
         except ValueError:
             self._error(400, "invalid_query")
             return
-        except (sqlite3.Error, OSError):
+        except ResponseLimit:
+            self._error(503, "response_limit")
+            return
+        except StateUnavailable:
             self._error(503, "state_unavailable")
             return
         self._reply(200, result)
@@ -352,7 +355,7 @@ class _ManagementRequest(BaseHTTPRequestHandler):
 
     def _reply(self, status: int, content: dict, *, allow: str | None = None, cookie: str | None = None) -> None:
         data = json.dumps(content, separators=(",", ":")).encode("ascii")
-        if len(data) > _RESPONSE_BYTES:
+        if len(data) > RESPONSE_BYTES:
             status, data = 503, b'{"error":"response_limit"}'
         self._send(status, data, "application/json", allow=allow, cookie=cookie)
 
@@ -385,13 +388,13 @@ class _ManagementRequest(BaseHTTPRequestHandler):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the local read-only API and dashboard.", allow_abbrev=False)
-    parser.add_argument("--state-dir", required=True, type=Path, help="Absolute existing monitor state directory")
+    parser.add_argument("--reader-socket", required=True, type=Path, help="Absolute systemd management socket path")
     parser.add_argument("--credential-file", required=True, type=Path, help="Absolute protected operator token file")
     parser.add_argument("--port", default="8765", help="Port on 127.0.0.1 (default 8765)")
     args, unexpected = parser.parse_known_args(argv)
     try:
         port = _positive_number(args.port, 65_535)
-        if unexpected or port < 1_024 or not args.state_dir.is_absolute() or not args.credential_file.is_absolute():
+        if unexpected or port < 1_024 or not valid_socket_path(args.reader_socket) or not args.credential_file.is_absolute():
             raise ValueError
     except ValueError:
         print("[CONFIG ERROR] Use absolute paths and a port from 1024 to 65535. See --help.", file=sys.stderr)
@@ -404,15 +407,10 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError):
         print("[CONFIG ERROR] The operator credential is missing or unsafe.", file=sys.stderr)
         return 2
-    state = ManagementState(args.state_dir)
-    try:
-        state.health()
-    except (sqlite3.Error, OSError):
-        print("[API ERROR] The existing monitor database is unavailable or unsupported.", file=sys.stderr)
-        return 1
+    reader = ReaderClient(args.reader_socket, require_coordination=True)
 
     def serve(stop_requested):
-        with ManagementServer(state, token, port, credential_file=args.credential_file) as server:
+        with ManagementServer(reader.request, token, port, credential_file=args.credential_file) as server:
             print(f"[API] Listening on {server.origin}.", flush=True)
             while not stop_requested():
                 server.handle_request()

@@ -1,0 +1,28 @@
+[Unit]
+Description=Cybekon Insight Community loopback management API
+After=cybekon-insight-reader.socket
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=cybekon-insight-api
+Group=cybekon-insight-api
+ExecStart=/opt/cybekon-insight-lane-b/.venv/bin/cybekon-api --reader-socket /run/cybekon-insight-reader.sock --credential-file /etc/cybekon-insight-api/token
+WorkingDirectory=/opt/cybekon-insight-lane-b
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2
+TimeoutStopSec=5s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/cybekon-insight -/run/cybekon-insight-publication -/var/log/cybekon -/etc/cybekon-insight
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost

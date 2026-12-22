@@ -9,6 +9,8 @@ from pathlib import Path
 from time import sleep
 from typing import TypeVar
 
+from .publication_guard import before_write, uncertain_write
+
 
 BUSY_TIMEOUT_SECONDS = 0.2
 RETRY_DELAYS = (0.05, 0.1)
@@ -165,6 +167,8 @@ def run_sqlite(
     operation: Callable[[sqlite3.Connection], _T],
     *,
     write: bool = False,
+    affects_publication: bool = True,
+    publication_kind: str | None = None,
 ) -> _T:
     """Retry lock errors only while the transaction outcome is known."""
     for delay in (*RETRY_DELAYS, None):
@@ -174,7 +178,12 @@ def run_sqlite(
                 if write:
                     connection.execute("BEGIN IMMEDIATE")
                 committing = False
+                publication = None
                 try:
+                    if write:
+                        publication = before_write(
+                            uri, affects_publication=affects_publication, publication_kind=publication_kind,
+                        )
                     result = operation(connection)
                     if write:
                         committing = True
@@ -182,10 +191,17 @@ def run_sqlite(
                 except BaseException as error:
                     if write and connection.in_transaction:
                         can_retry = False
-                        connection.rollback()
+                        try:
+                            connection.rollback()
+                        except BaseException:
+                            uncertain_write()
+                            raise
+                        if committing:
+                            uncertain_write()
                         can_retry = True
                     elif committing:
                         can_retry = False
+                        uncertain_write()
                         if isinstance(error, sqlite3.Error):
                             raise StorageCommitError(
                                 "SQLite could not confirm the commit outcome. "
@@ -193,6 +209,8 @@ def run_sqlite(
                             ) from error
                     raise
                 can_retry = False
+                if publication is not None:
+                    publication.after_write(affects_publication, publication_kind)
                 return result
         except sqlite3.Error as error:
             if not can_retry or _primary_code(error) not in _LOCK_ERRORS:

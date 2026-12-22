@@ -1,0 +1,35 @@
+[Unit]
+Description=Cybekon Insight Community read-only management worker
+Requires=cybekon-insight-reader.socket cybekon-insight-coordinator.socket
+After=cybekon-insight-reader.socket cybekon-insight-coordinator.socket
+PartOf=cybekon-insight-reader.socket
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=cybekon-insight-reader
+Group=cybekon-insight-reader
+Sockets=cybekon-insight-reader.socket cybekon-insight-coordinator.socket
+ExecStart=/opt/cybekon-insight-lane-b/.venv/bin/python -I -B -m cybekon_insight.management_reader --socket /run/cybekon-insight-reader.sock --coordination-socket /run/cybekon-insight-coordinator.sock --publication-dir /run/cybekon-insight-publication --monitor-user cybekon-insight --api-user cybekon-insight-api
+WorkingDirectory=/opt/cybekon-insight-lane-b
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=3s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadOnlyPaths=/run/cybekon-insight-publication
+InaccessiblePaths=/proc -/var/lib/cybekon-insight -/var/log/cybekon -/etc/cybekon-insight -/etc/cybekon-insight-api
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=~socket socketpair connect @debug @mount kill tkill tgkill pidfd_send_signal pidfd_open pidfd_getfd rt_sigqueueinfo rt_tgsigqueueinfo
+MemoryMax=64M
+TasksMax=4
+LimitNOFILE=32
+CPUQuota=50%

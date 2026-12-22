@@ -260,6 +260,7 @@ def tail_file(
     advance: Callable[[Progress], None],
     *,
     on_idle: Callable[[], None] | None = None,
+    idle_wait: Callable[[float], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> Generator[LogRecord, None, None]:
     """Follow one regular file. Callers commit each yielded progression before resuming."""
@@ -273,7 +274,7 @@ def tail_file(
         if not stopping() and on_idle is not None:
             on_idle()
         if not stopping():
-            time.sleep(seconds)
+            (idle_wait or time.sleep)(seconds)
 
     initial = _initial_reader(path, source, saved, advance, pause, stopping)
     if initial is None:

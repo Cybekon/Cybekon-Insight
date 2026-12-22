@@ -8,6 +8,7 @@ from . import blocker, correlation
 from .correlation import ThresholdDecision
 from .events import DetectionEvent
 from .response_policy import POLICY_VERSION, ResponseDecision, ResponsePolicy
+from .publication_guard import track_publication_keys
 from .sqlite_state import StorageSchemaError, run_sqlite, utc_text
 
 
@@ -191,15 +192,20 @@ class ResponseEvidenceMaintenance:
         delay = 60
         try:
             cutoff = utc_text(correlation.utc_now() - timedelta(days=RETENTION_DAYS))
+            selection = """
+                SELECT observation_id FROM response_decisions WHERE decided_at < ?
+                ORDER BY decided_at, observation_id LIMIT ?
+            """
+            parameters = (cutoff, MAINTENANCE_BATCH)
+
+            def purge(connection: sqlite3.Connection) -> int:
+                track_publication_keys(connection, "decisions", selection, parameters)
+                return connection.execute(
+                    f"DELETE FROM response_decisions WHERE observation_id IN ({selection})", parameters,
+                ).rowcount
+
             removed = run_sqlite(
-                self._uri, "response evidence retention",
-                lambda connection: connection.execute("""
-                    DELETE FROM response_decisions WHERE observation_id IN (
-                        SELECT observation_id FROM response_decisions WHERE decided_at < ?
-                        ORDER BY decided_at, observation_id LIMIT ?
-                    )
-                """, (cutoff, MAINTENANCE_BATCH)).rowcount,
-                write=True,
+                self._uri, "response evidence retention", purge, write=True, publication_kind="maintenance",
             )
         except sqlite3.Error:
             if not self._failed:
