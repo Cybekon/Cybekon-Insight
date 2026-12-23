@@ -5,8 +5,10 @@ import os
 import select
 import socket
 import sqlite3
+import stat
 import struct
 import sys
+from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
 from time import monotonic
@@ -27,6 +29,34 @@ _CONNECTION_SECONDS = CLIENT_SECONDS
 _QUERY_RATE = 5
 _QUERY_BURST = 2
 _LISTEN_FD = 3
+_PASSWD_PATH = Path("/etc/passwd")
+
+
+def _local_identities(records: Iterable[str], api_user: str, monitor_user: str,
+                      reader_uid: int) -> tuple[tuple[int, int], tuple[int, int], int]:
+    roles = {api_user, monitor_user}
+    reader_id = str(reader_uid)
+    accounts: dict[str, tuple[int, int]] = {}
+    reader_groups: list[int] = []
+    for record in records:
+        fields = record.rstrip("\n").split(":")
+        name = fields[0]
+        if name not in roles and (len(fields) < 3 or fields[2].lstrip("0") != reader_id):
+            continue
+        if len(fields) != 7 or not all(field.isascii() and field.isdecimal() for field in fields[2:4]):
+            raise ValueError("Invalid local service account.")
+        uid, gid = map(int, fields[2:4])
+        if not (0 <= uid < 2**32 - 1 and 0 <= gid < 2**32 - 1):
+            raise ValueError("Invalid local service account ID.")
+        if name in roles:
+            if name in accounts:
+                raise ValueError("Ambiguous local service account.")
+            accounts[name] = (uid, gid)
+        if uid == reader_uid:
+            reader_groups.append(gid)
+    if len(reader_groups) != 1:
+        raise ValueError("Missing or ambiguous local reader account.")
+    return accounts[api_user], accounts[monitor_user], reader_groups[0]
 
 
 class ManagementReader:
@@ -151,8 +181,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket", required=True, type=Path)
     parser.add_argument("--coordination-socket", required=True, type=Path)
     parser.add_argument("--publication-dir", required=True, type=Path)
-    parser.add_argument("--monitor-user", required=True)
-    parser.add_argument("--api-user", required=True)
+    parser.add_argument("--monitor-user", required=True, help="Local monitor account in /etc/passwd")
+    parser.add_argument("--api-user", required=True, help="Local API account in /etc/passwd")
     args = parser.parse_args(argv)
     if (sys.platform != "linux" or os.geteuid() == 0 or not hasattr(socket, "SO_PEERCRED")
             or not valid_socket_path(args.socket) or not valid_socket_path(args.coordination_socket)
@@ -160,32 +190,36 @@ def main(argv: list[str] | None = None) -> int:
         print("[READER ERROR] Use an unprivileged Linux service and absolute, trusted paths.", file=sys.stderr)
         return 2
 
-    import pwd
-
     try:
-        account = pwd.getpwnam(args.api_user)
-        publisher = pwd.getpwnam(args.monitor_user)
-        reader = pwd.getpwuid(os.geteuid())
-        if (len({0, account.pw_uid, publisher.pw_uid, reader.pw_uid}) != 4
-                or len({0, account.pw_gid, publisher.pw_gid, os.getegid()}) != 4
-                or reader.pw_gid != os.getegid()
-                or set(os.getgroups()) - {reader.pw_gid}
+        reader_uid, reader_gid = os.geteuid(), os.getegid()
+        # NSS can create an nscd socket even for local accounts. The reader may
+        # only use its inherited sockets, so read the local account file directly.
+        fd = os.open(_PASSWD_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="surrogateescape") as records:
+            info = os.fstat(records.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Unsafe local account file.")
+            account, publisher, primary_gid = _local_identities(records, args.api_user, args.monitor_user, reader_uid)
+        if (len({0, account[0], publisher[0], reader_uid}) != 4
+                or len({0, account[1], publisher[1], reader_gid}) != 4
+                or primary_gid != reader_gid
+                or set(os.getgroups()) - {reader_gid}
                 or os.environ.get("LISTEN_PID") != str(os.getpid())
                 or os.environ.get("LISTEN_FDS") != "2"):
             raise ValueError
         names = os.environ.get("LISTEN_FDNAMES", "").split(":")
         if sorted(names) != ["coordination", "management"]:
             raise ValueError
-        trusted_socket(args.socket, account.pw_gid)
-        trusted_socket(args.coordination_socket, publisher.pw_gid)
+        trusted_socket(args.socket, account[1])
+        trusted_socket(args.coordination_socket, publisher[1])
         with (socket.socket(fileno=_LISTEN_FD + names.index("management")) as listener,
               socket.socket(fileno=_LISTEN_FD + names.index("coordination")) as coordination):
             _validate_listener(listener, args.socket)
             _validate_listener(coordination, args.coordination_socket)
-            state = PublishedState(args.publication_dir, publisher.pw_uid, reader.pw_gid)
-            reader = ManagementReader(state, account.pw_uid, account.pw_gid, authorize=state.authorize)
+            state = PublishedState(args.publication_dir, publisher[0], reader_gid)
+            reader = ManagementReader(state, *account, authorize=state.authorize)
             return run_with_shutdown(lambda stopping: reader.serve(
-                listener, stopping, coordination=coordination, monitor_identity=(publisher.pw_uid, publisher.pw_gid),
+                listener, stopping, coordination=coordination, monitor_identity=publisher,
             ))
     except (OSError, KeyError, ValueError):
         print("[READER ERROR] The configured API identity or inherited socket is unavailable.", file=sys.stderr)

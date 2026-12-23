@@ -20,6 +20,30 @@ from src.management_state import ManagementState
 _LINUX = sys.platform == "linux" and hasattr(socket, "SO_PEERCRED") and os.getuid() != 0
 _TOKEN = b"ab" * 32
 
+_LOCAL_ROLES = (
+    "api:x:801:811::/nonexistent:/usr/sbin/nologin\n",
+    "monitor:x:802:812::/nonexistent:/usr/sbin/nologin\n",
+    "reader:x:803:813::/nonexistent:/usr/sbin/nologin\n",
+)
+
+
+def test_reader_resolves_dedicated_local_accounts():
+    assert worker._local_identities(_LOCAL_ROLES, "api", "monitor", 803) == ((801, 811), (802, 812), 813)
+
+
+@pytest.mark.parametrize("records", [
+    _LOCAL_ROLES[1:],
+    _LOCAL_ROLES[:2],
+    _LOCAL_ROLES + (_LOCAL_ROLES[0],),
+    _LOCAL_ROLES + ("alias:x:0803:814::/nonexistent:/usr/sbin/nologin\n",),
+    ("api:x:+801:811::/nonexistent:/usr/sbin/nologin\n", *_LOCAL_ROLES[1:]),
+    ("api:x:4294967295:811::/nonexistent:/usr/sbin/nologin\n", *_LOCAL_ROLES[1:]),
+    (*_LOCAL_ROLES[:2], "reader:x:803:bad::/nonexistent:/usr/sbin/nologin\n"),
+])
+def test_reader_rejects_missing_ambiguous_or_malformed_local_accounts(records):
+    with pytest.raises((KeyError, ValueError)):
+        worker._local_identities(records, "api", "monitor", 803)
+
 
 @pytest.mark.parametrize("operation", ipc.SUMMARY_OPERATIONS)
 def test_summary_operations_have_no_parameters(operation):
