@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .database import STATE_FILENAME
+from .management_handoff_broker import FIRST_GENERATION, RANGE_SIZE, STOP_GENERATION
 from .management_ipc import MAX_ROW_ID, StateUnavailable
 from .management_state import ManagementState, _FEEDS
 from .publication_guard import MARKER, writer
@@ -102,13 +103,15 @@ def _exclusive_owner(path: Path, *, create: bool = False) -> Iterator[None]:
 class PublicationWriter:
     """Own one live grant. A restored or previously opted-in source starts fenced."""
 
-    def __init__(self, source_dir: Path, directory: Path, group: int):
+    def __init__(self, source_dir: Path, directory: Path, group: int, *, allow_initial: bool = True):
         self.source = source_dir / STATE_FILENAME
         self.directory = directory
         self.group = group
+        self._allow_initial = allow_initial
         self._authority: int | None = None
         self.generation: int | None = None
         self._serial = 0
+        self._serial_stop = FIRST_GENERATION
         self._created = 0
         self._origin: os.stat_result | None = None
         self._next = 0
@@ -152,7 +155,7 @@ class PublicationWriter:
             with os.fdopen(fd, "wb") as stream:
                 os.fsync(stream.fileno())
             self._sync_directory(raw)
-            self._eligible = not self.source.exists()
+            self._eligible = self._allow_initial and not self.source.exists()
         with _exclusive_owner(marker):
             token = writer.set(self)
             try:
@@ -234,12 +237,31 @@ class PublicationWriter:
         if (not self._eligible or self._authority is None or self._pending
                 or not 0 <= _tick() - self._created < _AGE_NS):
             return
+        if self._serial + 1 >= self._serial_stop:
+            self.stop_publication()
+            return
         self._serial += 1
         try:
             _lock_file(self._authority, self._serial, grant=True)
             self.generation = self._serial
         except OSError:
             self.stop_publication()
+
+    def adopt_handoff(self, staged_writer, origin, high, created, start, stop) -> None:
+        if (writer.get() is not self or self._authority is not None or self._eligible
+                or staged_writer._authority is None
+                or not FIRST_GENERATION <= start < stop <= STOP_GENERATION
+                or (start - FIRST_GENERATION) % RANGE_SIZE or stop - start != RANGE_SIZE):
+            raise StateUnavailable("Invalid publication handoff.")
+        self._authority, staged_writer._authority = staged_writer._authority, None
+        self._serial, self._serial_stop = start - 1, stop
+        self._origin, self._high, self._created = origin, high, created
+        self._next = created + _INTERVAL_NS
+        self._eligible = True
+        self._regrant()
+        if self.generation is None:
+            self.stop_publication()
+            raise StateUnavailable("Publication handoff could not grant authority.")
 
     def _prepare_image(self, image: Path) -> None:
         self._authority = os.open(self.directory / _AUTHORITY, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o640)

@@ -1220,3 +1220,6 @@ Repeat runs and compare medians on the same filesystem and machine.
 Console output and service-manager overhead are outside the measurement.
 Results depend on polling cadence, storage and workload. Use longer
 measurements on the intended host to evaluate deployment capacity.
+
+The optional Lane B durable publication handoff uses a separate broker during
+explicit cold recovery. See the [handoff deployment example](examples/management-handoff.md).

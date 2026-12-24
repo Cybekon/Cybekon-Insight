@@ -25,6 +25,7 @@ cybekon-monitor = "cybekon_insight.monitor_cli:run_cli"
 cybekon-delivery = "cybekon_insight.delivery_service:main"
 cybekon-notifications = "cybekon_insight.notification_control:main"
 cybekon-api = "cybekon_insight.management_api:main"
+cybekon-handoff-broker = "cybekon_insight.management_handoff_broker:main"
 
 [tool.setuptools]
 packages = ["cybekon_insight"]

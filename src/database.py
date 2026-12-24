@@ -206,16 +206,20 @@ def open_notification_state(directory: Path, *, read_only: bool = False) -> Noti
 
 class SecurityDB:
     def __init__(
-        self, db_folder: str | os.PathLike[str] = "db", db_name: str = STATE_FILENAME
+        self, db_folder: str | os.PathLike[str] = "db", db_name: str = STATE_FILENAME,
+        *, allow_migration: bool = True,
     ):
         self.db_folder = db_folder
-        path = prepare_state(db_folder, db_name)
+        path = prepare_state(db_folder, db_name, create=allow_migration)
         self.db_path = str(path)
         self._uri = path.as_uri() + "?mode=rw"
         self.notifications = NotificationStore(path)
         self.response_maintenance = ResponseEvidenceMaintenance(self._uri)
         self._notification_degraded: EnqueueOutcome | None = None
-        self.setup_db()
+        if allow_migration:
+            self.setup_db()
+        else:
+            run_sqlite(path.as_uri() + "?mode=ro", "schema validation", validate_current_schema)
 
     def setup_db(self) -> None:
         """Upgrade supported state without rewriting its observations or checkpoint."""

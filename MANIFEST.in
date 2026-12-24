@@ -7,3 +7,4 @@ include examples/cybekon-insight.service examples/monitor.conf
 include examples/cybekon-insight-api.service examples/cybekon-insight-reader.service examples/cybekon-insight-reader.socket
 include examples/cybekon-insight-coordinator.socket examples/cybekon-insight-monitor-lane-b.conf
 include examples/cybekon-delivery.service.disabled examples/notification-delivery.conf
+include examples/management-handoff.md

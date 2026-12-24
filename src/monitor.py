@@ -127,6 +127,15 @@ def _resume(stream: BinaryIO, saved: Checkpoint) -> _Reader | None:
     return _Reader(stream, saved, head, tail)
 
 
+def checkpoint_matches(path: Path, checkpoint: Checkpoint) -> bool:
+    """Verify that the current input can resume directly at a committed checkpoint."""
+    if checkpoint.source != str(path):
+        return False
+    with open_log(path) as stream:
+        return (_resume(stream, checkpoint) is not None
+                and file_identity(path.stat()) == checkpoint.identity)
+
+
 def _rotated_reader(
     path: Path, saved: Checkpoint, stopping: Callable[[], bool]
 ) -> _Reader | None:
